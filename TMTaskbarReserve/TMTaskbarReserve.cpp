@@ -569,17 +569,61 @@ namespace {
 
             size_t nb = visBtns.size();
 
-            // 5. 一次性收敛闭环（拒绝 +3 DIP 蠕动式恢复，模拟 Windows 原生一次性恢复手感）
-            // 策略：
-            //   A. 检测到应用按钮个数增减（开关窗口）时，标记一次“优先尝试恢复原版上限 180 DIP”的机会；
-            //      只要右边缘有富余（slack > 20px），立刻一次性恢复到原版上限 180 DIP，让按钮按原生宽度一次展开。
-            //      若 180 DIP 能宽松装下（slack >= 6），直接死区锁定，100% 与原版宽度一致。
-            //   B. 若 180 DIP 装不下（或当前已顶死 slack < 6），用“顶在当前上限上的按钮数 kCap”做线性外推：
-            //      newCap = curCap + (slack - targetSlack) / (kCap * scale)，一步算到目标富余区（targetSlack = 16px），
-            //      因为短中标签自然宽远小于上限不会顶在 cap 上，kCap 精确等于长标题数，一次即可落到 [6, 45] 死区。
-            //   C. 容器 rep.MaxWidth 始终将排布右边界限制在 targetRightPx，因此尝试恢复 180 DIP 绝不会压到 TM（零重叠兜底）。
-            int capPx = static_cast<int>(std::lround(g_btnCapDip * scale));
+            // 5. 快速一次性收敛闭环（拒绝每轮减一点点导致的蠕动，同时严格防止 180 来回弹振荡）
+            // 三条互斥规则：
+            //   [规则1] 压缩态（右边缘顶死 targetRightPx）：说明期望总宽 > 可用宽且超出量未知，绝不按 slack 做微小步进，
+            //           而是直接一次性降到保守宽松上限 (desiredWAvailPx - 60) / (scale * nb)，一步跳出压缩态进入宽松态。
+            //           注意：此处不清 g_tryFullCapPending，让关窗恢复原版上限的机会在跳出压缩后依然生效。
+            //   [规则2] 宽松态且 g_tryFullCapPending（仅在应用按钮个数 nb 变化时置 true）：
+            //           只要 slack > 20px，一次性恢复到原版默认上限 180 DIP（360px），并立即消费掉标记（false）。
+            //           若 180 装得下，直接落在死区永久锁定（100% 原生宽度）；若装不下，后续由规则1/3收敛且绝不再回 180。
+            //   [规则3] 宽松态且非上述恢复步骤，但富余 slack > 60px：
+            //           在宽松态下 kCap（宽度顶在上限上的按钮数）可精确测得，用线性外推一次把上限升到目标富余 24px 处，
+            //           随后落入 [6, 60] 死区永久锁定，绝不蠕动。
+            size_t nb = visBtns.size();
+            double capPx = g_btnCapDip * scale;
             int kCap = 0;
+            for (auto& b : visBtns) {
+                double wpx = b.ActualWidth() * scale;
+                if (std::abs(wpx - capPx) <= 6.0) kCap++;
+            }
+
+            if (static_cast<int>(nb) != g_lastBtnCount) {
+                g_lastBtnCount = static_cast<int>(nb);
+                if (nb > 0) g_tryFullCapPending = true;
+            }
+
+            double slackPx = targetRightPx - maxBtnRight;
+            ULONGLONG nowT = GetTickCount64();
+            if (nowT >= g_settleUntilTick && nb > 0) {
+                if (slackPx < 4.0 || maxBtnRight > targetRightPx + 1.0) {
+                    // 规则1：压缩态，一次跳到保守宽松上限（已不高于该值则不动，防止下限处死循环）
+                    double safeCap = (desiredWAvailPx - 60.0) / (scale * static_cast<double>(nb));
+                    if (safeCap < 96.0) safeCap = 96.0;
+                    if (safeCap > 180.0) safeCap = 180.0;
+                    if (g_btnCapDip > safeCap + 1.0) {
+                        g_btnCapDip = safeCap;
+                        g_settleUntilTick = nowT + 450;
+                    }
+                } else if (g_tryFullCapPending && slackPx > 20.0) {
+                    // 规则2：每次开关窗口后最多尝试一次恢复原版 180 DIP 上限
+                    g_tryFullCapPending = false;
+                    if (g_btnCapDip < 179.5) {
+                        g_btnCapDip = 180.0;
+                        g_settleUntilTick = nowT + 450;
+                    }
+                } else if (slackPx > 60.0 && g_btnCapDip < 179.5) {
+                    // 规则3：宽松态大空档，利用精确 kCap 一次升到目标位置（目标留 24px 富余）
+                    int kUse = (kCap > 0) ? kCap : static_cast<int>((nb + 1) / 2);
+                    if (kUse < 1) kUse = 1;
+                    double targetCap = g_btnCapDip + (slackPx - 24.0) / (kUse * scale);
+                    if (targetCap > 180.0) targetCap = 180.0;
+                    if (targetCap - g_btnCapDip >= 1.5) {
+                        g_btnCapDip = targetCap;
+                        g_settleUntilTick = nowT + 450;
+                    }
+                }
+            }
             for (auto& b : visBtns) {
                 double wpx = b.ActualWidth() * scale;
                 if (wpx >= capPx - 5.0) kCap++;
