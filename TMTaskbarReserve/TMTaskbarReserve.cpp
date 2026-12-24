@@ -317,7 +317,8 @@ namespace {
     static std::shared_ptr<FrameworkElement> g_rep = nullptr;
 
     static bool g_applied = false;
-    static bool g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
+static bool g_hasBaseline = false;
+static bool g_cleanedBtnCapsOnce = false;
     static Thickness g_savedRepMargin{};
     static double g_savedRepMaxWidth = (std::numeric_limits<double>::infinity)();
     static HorizontalAlignment g_savedRepHA = HorizontalAlignment::Stretch;
