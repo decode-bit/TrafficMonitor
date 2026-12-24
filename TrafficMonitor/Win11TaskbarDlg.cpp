@@ -2,6 +2,11 @@
 #include "Win11TaskbarDlg.h"
 #include "WindowsSettingHelper.h"
 
+CWin11TaskbarDlg::~CWin11TaskbarDlg()
+{
+    m_avoid_helper.Stop();
+}
+
 void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
 {
     ::GetWindowRect(m_hNotify, m_rcNotify);
@@ -11,7 +16,9 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
     //设置窗口大小
     m_rect.right = m_rect.left + m_window_width;
     m_rect.bottom = m_rect.top + m_window_height;
-    if (force_adjust || m_rcNotify.Width() != m_last_notify_width || m_rcStart.left != m_last_start_pos)   //如果最小化窗口的宽度改变了，重新设置任务栏窗口的位置
+    bool origin_pos_updated = (force_adjust || m_rcNotify.Width() != m_last_notify_width || m_rcStart.left != m_last_start_pos);
+    int notify_x_pos = m_rcNotify.left;
+    if (origin_pos_updated)   //如果最小化窗口的宽度改变了，重新设置任务栏窗口的位置
     {
         m_last_notify_width = m_rcNotify.Width();
         m_last_start_pos = m_rcStart.left;
@@ -28,7 +35,6 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
             //else
             //{
             //通知区窗口的水平位置
-            int notify_x_pos = m_rcNotify.left;
             //没有获取到通知区位置的情况
             if (notify_x_pos == 0)
             {
@@ -82,7 +88,52 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
         //if (m_rcTaskbar.Height() > m_rect.Height() && m_rect.bottom > m_rcTaskbar.Height())
         //    m_rect.MoveToY(m_rcTaskbar.Height() - m_rect.Height());
 
-        MoveWindow(m_rect);
+    }
+
+    if (theApp.m_taskbar_data.auto_avoid_overlap && m_window_width > 0)
+    {
+        // 开启智能避让：上方原版公式得到的 m_rect.left 作为“首选原位”（包含用户水平偏移等设置）
+        int origin_left = m_rect.left;
+        // 若用户主动改变了手动水平偏移（与窗口宽度微变区分），重置避让状态立即重新评估
+        if (m_last_origin_left != -1)
+        {
+            int diff = origin_left - m_last_origin_left;
+            if (diff < 0) diff = -diff;
+            if (diff > DPI(10))
+                m_avoid_helper.ResetState();
+        }
+        m_last_origin_left = origin_left;
+
+        int bound_left = DPI(4);
+        int bound_right{ 0 };
+        if (m_rcNotify.left != 0)
+            bound_right = (m_rcNotify.left - m_rcTaskbar.left) + 2;
+        else
+            bound_right = notify_x_pos + 2;
+        if (bound_right <= bound_left)
+            bound_right = m_rcTaskbar.Width();
+
+        int target_left = m_avoid_helper.Compute(origin_left, m_window_width, bound_left, bound_right,
+            theApp.m_taskbar_data.auto_avoid_scope, DPI(4));
+        m_rect.MoveToX(target_left);
+
+        // 只有位置或尺寸真正发生变化才移动窗口，避免每 100ms 无意义重绘
+        if (force_adjust || !m_has_last_moved_rect || m_last_moved_rect.left != m_rect.left
+            || m_last_moved_rect.Width() != m_rect.Width() || m_last_moved_rect.top != m_rect.top)
+        {
+            MoveWindow(m_rect);
+            m_last_moved_rect = m_rect;
+            m_has_last_moved_rect = true;
+        }
+    }
+    else
+    {
+        // 关闭自动避让：完全保持原版行为
+        m_avoid_helper.ResetState();
+        m_has_last_moved_rect = false;
+        m_last_origin_left = -1;
+        if (origin_pos_updated)
+            MoveWindow(m_rect);
     }
 }
 
@@ -91,6 +142,7 @@ void CWin11TaskbarDlg::InitTaskbarWnd()
     m_hNotify = ::FindWindowEx(m_hTaskbar, 0, L"TrayNotifyWnd", NULL);
     m_hStart = ::FindWindowEx(m_hTaskbar, nullptr, L"Start", NULL);
     ::GetWindowRect(m_hNotify, m_rcNotify);
+    m_avoid_helper.Start(m_hTaskbar, GetSafeHwnd());
 }
 
 void CWin11TaskbarDlg::ResetTaskbarPos()

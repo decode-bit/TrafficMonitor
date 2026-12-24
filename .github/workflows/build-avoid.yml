@@ -1,0 +1,148 @@
+name: Build Avoid-Overlap Fork
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ master ]
+    paths:
+      - '.github/workflows/build-avoid.yml'
+      - 'TrafficMonitor/**'
+      - 'OpenHardwareMonitorApi/**'
+
+permissions:
+  contents: write
+
+jobs:
+  build_standard:
+    name: Build Standard x64 (with temperature support)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add msbuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build OpenHardwareMonitorApi (x64 Release)
+        shell: pwsh
+        run: |
+          msbuild "OpenHardwareMonitorApi\OpenHardwareMonitorApi.vcxproj" -t:Build -p:Configuration=Release -p:Platform=x64 -p:PlatformToolset=v143 -p:SolutionDir="$env:GITHUB_WORKSPACE\\" -m -v:minimal
+
+      - name: Build TrafficMonitor Standard (x64 Release)
+        shell: pwsh
+        run: |
+          msbuild "TrafficMonitor\TrafficMonitor.vcxproj" -t:Build -p:Configuration=Release -p:Platform=x64 -p:PlatformToolset=v143 -p:SolutionDir="$env:GITHUB_WORKSPACE\\" -m -v:minimal
+
+      - name: Package Standard x64
+        shell: pwsh
+        run: |
+          $outDir = "Bin\x64\Release"
+          if (-not (Test-Path "$outDir\TrafficMonitor.exe")) {
+            Write-Error "TrafficMonitor.exe not found in $outDir"
+            exit 1
+          }
+          $pkg = "pkg_standard"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "$outDir\TrafficMonitor.exe" $pkg
+          if (Test-Path "$outDir\OpenHardwareMonitorApi.dll") { Copy-Item "$outDir\OpenHardwareMonitorApi.dll" $pkg }
+          if (Test-Path "$outDir\LibreHardwareMonitorLib.dll") { Copy-Item "$outDir\LibreHardwareMonitorLib.dll" $pkg }
+          Copy-Item "TrafficMonitor\language" $pkg -Recurse -Force
+          Compress-Archive -Path "$pkg\*" -DestinationPath "TrafficMonitor-V1.86-Avoid-Standard-x64.zip" -Force
+          Get-Item "TrafficMonitor-V1.86-Avoid-Standard-x64.zip" | Format-List Name, Length
+
+      - name: Upload Standard Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficMonitor-Standard-x64
+          path: TrafficMonitor-V1.86-Avoid-Standard-x64.zip
+          retention-days: 30
+
+  build_lite:
+    name: Build Lite x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Add msbuild to PATH
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Run msbuild Lite
+        run: msbuild TrafficMonitor_Lite.sln -p:configuration="Release (lite)" -p:platform=x64 -p:platformToolset=v143
+
+      - name: Package Lite x64
+        shell: pwsh
+        run: |
+          $outDir = "Bin\x64\Release (lite)"
+          if (-not (Test-Path "$outDir\TrafficMonitor.exe")) {
+            Write-Error "TrafficMonitor.exe not found in $outDir"
+            exit 1
+          }
+          $pkg = "pkg_lite"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "$outDir\TrafficMonitor.exe" $pkg
+          Get-ChildItem "$outDir\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $pkg
+          Copy-Item "TrafficMonitor\language" $pkg -Recurse -Force
+          Compress-Archive -Path "$pkg\*" -DestinationPath "TrafficMonitor-V1.86-Avoid-Lite-x64.zip" -Force
+          Get-Item "TrafficMonitor-V1.86-Avoid-Lite-x64.zip" | Format-List Name, Length
+
+      - name: Upload Lite Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficMonitor-Lite-x64
+          path: TrafficMonitor-V1.86-Avoid-Lite-x64.zip
+          retention-days: 30
+
+  publish_release:
+    name: Publish Release Assets
+    runs-on: windows-latest
+    if: ${{ always() && (needs.build_standard.result == 'success' || needs.build_lite.result == 'success') }}
+    needs: [ build_standard, build_lite ]
+    steps:
+      - name: Download Standard Artifact
+        if: ${{ needs.build_standard.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: TrafficMonitor-Standard-x64
+          path: dist
+
+      - name: Download Lite Artifact
+        if: ${{ needs.build_lite.result == 'success' }}
+        uses: actions/download-artifact@v4
+        with:
+          name: TrafficMonitor-Lite-x64
+          path: dist
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = "v1.86-avoid"
+          $notes = @"
+          TrafficMonitor V1.86 Fork（Windows 11 任务栏智能避让版）
+
+          改动说明：
+          1. 新增 Win11 任务栏智能避让引擎：自动感知开始按钮、搜索/小工具按钮、任务栏应用按钮（含带文字标签宽按钮）及其他程序嵌入任务栏的窗口。
+          2. 原位不重叠时不移动；重叠时自动选择最近空位（支持左/右边缘粘性锚定，不随网速位数微变抖动），原位持续宽敞 5 秒后自动回归。
+          3. 在“选项设置 - 任务栏 - Win11任务栏设置”中新增“自动避让任务栏图标和其他程序窗口”总开关（默认开启）和“优先位置”下拉选项（原位优先 / 优先左侧空位 / 优先右侧空位）。取消勾选即完全恢复原版行为。
+          4. 顺手修复 CommonData.cpp 中 ValidWindowOffsetLeft() 误改 window_offset_top 的原作者笔误。
+          5. 同步简体中文、繁体中文、英文多语言词条。
+
+          - Standard 版：含温度监控接口（与你本机 V1.86 标准版一致）。
+          - Lite 版：精简版（不带温度接口）。
+
+          源码基线：zhongyang219/TrafficMonitor master (930f175)。
+          "@
+          $existing = $null
+          try { $existing = gh release view $tag --json tagName 2>$null } catch {}
+          if (-not $existing) {
+            gh release create $tag --target $env:GITHUB_SHA --title "V1.86 Win11 任务栏智能避让版" --notes $notes --latest=false
+          } else {
+            gh release edit $tag --notes $notes --target $env:GITHUB_SHA
+          }
+          $zips = Get-ChildItem "dist\*.zip"
+          foreach ($z in $zips) {
+            gh release upload $tag $z.FullName --clobber
+            Write-Output ("Uploaded: " + $z.Name)
+          }
+          gh release view $tag --json assets,url

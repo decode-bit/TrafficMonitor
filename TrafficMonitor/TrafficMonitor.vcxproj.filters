@@ -565,6 +565,9 @@
     <ClInclude Include="DrawCommonHelper.h">
       <Filter>源文件和头文件\公共的类\DrawCommon</Filter>
     </ClInclude>
+    <ClInclude Include="TaskbarAvoidHelper.h">
+      <Filter>源文件和头文件\TaskBarDlg</Filter>
+    </ClInclude>
   </ItemGroup>
   <ItemGroup>
     <ClCompile Include="StaticEx.cpp">
@@ -848,6 +851,9 @@
     </ClCompile>
     <ClCompile Include="DrawCommonHelper.cpp">
       <Filter>源文件和头文件\公共的类\DrawCommon</Filter>
+    </ClCompile>
+    <ClCompile Include="TaskbarAvoidHelper.cpp">
+      <Filter>源文件和头文件\TaskBarDlg</Filter>
     </ClCompile>
   </ItemGroup>
   <ItemGroup>

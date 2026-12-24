@@ -1,9 +1,11 @@
 ﻿#pragma once
 #include "TaskBarDlg.h"
+#include "TaskbarAvoidHelper.h"
 class CWin11TaskbarDlg :
     public CTaskBarDlg
 {
 public:
+    ~CWin11TaskbarDlg();
 
 private:
     // 通过 CTaskBarDlg 继承
@@ -18,6 +20,11 @@ private:
     CRect m_rcStart;     //开始按钮的矩形区域
     int m_last_notify_width{};
     int m_last_start_pos{};
+
+    CTaskbarAvoidHelper m_avoid_helper;
+    CRect m_last_moved_rect;
+    bool m_has_last_moved_rect{ false };
+    int m_last_origin_left{ -1 };
 
     // 通过 CTaskBarDlg 继承
     void CheckTaskbarOnTopOrBottom() override;
