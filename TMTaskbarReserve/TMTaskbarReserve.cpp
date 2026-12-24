@@ -583,19 +583,24 @@ namespace {
             }
 
             // 5. 死区闭环调整按钮上限 btnCapDip（只在布局已稳定 settle 后调节，绝不抖动）
+            // 关键规律：TaskbarCollapsibleLayout 在期望总宽 > 可用宽时，会按比例/分摊把按钮压窄并铺满可用宽度，
+            // 导致按钮群右边缘死死顶在目标右边界（富余 slack ≈ 0），各按钮宽度也不一定相同（轻度压缩）；
+            // 反之当期望总宽 < 可用宽（宽松档）时，按钮按自然宽度排布后右边缘会留出明显富余（slack > 10px）。
+            // 因此以“右边缘富余 slack”为核心反馈信号：顶死即降上限，富余过大才升上限，死区内锁定不动。
+            double slackPx = targetRightPx - maxBtnRight;
             ULONGLONG nowT = GetTickCount64();
             if (nowT >= g_settleUntilTick && nb > 0) {
-                if (compressed || maxBtnRight > targetRightPx + 2.0) {
-                    double nextCap = g_btnCapDip - (compressed ? 6.0 : 4.0);
+                if (compressed || slackPx < 12.0 || maxBtnRight > targetRightPx + 2.0) {
+                    double nextCap = g_btnCapDip - (compressed ? 6.0 : 3.0);
                     if (nextCap < 96.0) nextCap = 96.0;
                     if (nextCap != g_btnCapDip) {
                         g_btnCapDip = nextCap;
-                        g_settleUntilTick = nowT + 500;
+                        g_settleUntilTick = nowT + 450;
                     }
-                } else if (maxBtnRight < targetRightPx - 110.0 && g_btnCapDip < 160.0) {
-                    g_btnCapDip = g_btnCapDip + 1.5;
-                    if (g_btnCapDip > 160.0) g_btnCapDip = 160.0;
-                    g_settleUntilTick = nowT + 500;
+                } else if (slackPx > 90.0 && g_btnCapDip < 156.0) {
+                    g_btnCapDip = g_btnCapDip + 1.0;
+                    if (g_btnCapDip > 156.0) g_btnCapDip = 156.0;
+                    g_settleUntilTick = nowT + 450;
                 }
             }
 
