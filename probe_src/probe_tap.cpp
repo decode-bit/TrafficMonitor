@@ -395,8 +395,8 @@ static DWORD WINAPI ContextWorkerThread(LPVOID param) {
     AppendLog(L"[Context统计] 总回调=" + std::to_wstring(totalCb) + L" 根节点=[" + rootsSummary + L"] 相关类型=[" + likeSummary + L"]");
 
     if (hTaskbar) {
-        WalkParam wp{ctx->diag, ctx->data};
-        bool ok = RunFromWindowThread(hTaskbar, DoWalk, &wp, 20000);
+        WalkParam* wp = new WalkParam{ctx->diag, ctx->data};
+        bool ok = RunFromWindowThread(hTaskbar, DoWalk, wp, 20000);
         AppendLog(L"[Context] RunFromWindowThread 结果 ok=" + std::to_wstring(ok));
     } else {
         AppendLog(L"[Context] 找不到 Shell_TrayWnd!");
@@ -467,7 +467,7 @@ struct SimpleFactory : winrt::implements<SimpleFactory<T>, IClassFactory, winrt:
     }
 };
 
-STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try {
+extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try {
     if (rclsid == CLSID_TMProbeTap) {
         *ppv = nullptr;
         auto fac = winrt::make_self<SimpleFactory<TapObject>>(); return fac.as(riid, ppv);
@@ -477,12 +477,12 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try {
     return E_FAIL;
 }
 
-STDAPI DllCanUnloadNow() {
+extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllCanUnloadNow() {
     return S_FALSE;
 }
 
 static std::wstring FixedLogPath() {
-    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v3.txt";
+    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v4.txt";
 }
 static void WriteLogFixed(const std::wstring& s) {
     AcquireSRWLockExclusive(&g_logLock);
@@ -496,7 +496,7 @@ using PFN_IXDE = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWS
 static HRESULT SafeCallIxdeInProc(PFN_IXDE fn, const wchar_t* loc) {
     HRESULT hr = E_FAIL;
     __try {
-        hr = fn(L"VisualDiagConnection1", GetCurrentProcessId(), nullptr, loc, CLSID_TMProbeTap, nullptr);
+        hr = fn(L"VisualDiagConnection1", GetCurrentProcessId(), L"", loc, CLSID_TMProbeTap, nullptr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         hr = static_cast<HRESULT>(0xE0000002);
     }
