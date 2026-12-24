@@ -647,7 +647,6 @@ static bool g_cleanedBtnCapsOnce = false;
                 try { b.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
             }
             g_touchedBtns.clear();
-            size_t nb = visBtns.size();
             g_applied = false;
             g_appliedAtomic.store(false);
             g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
