@@ -630,12 +630,13 @@ namespace {
         auto* mp = static_cast<SlotParam*>(p);
         mp->ok = true;
         try {
-            if (g_hasBaseline) {
-                if (g_rep && *g_rep) {
-                    try { (*g_rep).Margin(g_savedRepMargin); } catch (...) {}
-                    try { (*g_rep).HorizontalAlignment(g_savedRepHA); } catch (...) {}
-                    try { (*g_rep).MaxWidth(g_savedRepMaxWidth); } catch (...) {}
-                }
+            // 必须用 ClearValue 清除本地修改值，而非把基线数值写回：
+            // 写回具体数值会作为 LocalValue 覆盖系统原生样式/绑定表达式，导致宽度与对齐锁死；
+            // ClearValue 才能让系统原生排布（居中、默认按钮上限）完整重新接管。
+            if (g_rep && *g_rep) {
+                try { (*g_rep).ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
+                try { (*g_rep).ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
+                try { (*g_rep).ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
             }
 
             // 清除所有应用按钮（含当前视觉树内与本轮改过的）的本地 MaxWidth，恢复样式默认 180 DIP
