@@ -1,4 +1,4 @@
-﻿﻿#pragma once
+﻿#pragma once
 #include "TaskBarDlg.h"
 #include "Win11SlotReserve.h"
 class CWin11TaskbarDlg :
