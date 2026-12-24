@@ -479,22 +479,62 @@ STDAPI DllCanUnloadNow() {
     return S_FALSE;
 }
 
-static void WriteEarlyAscii(const char* s) {
-    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_dll_loaded.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        char buf[256];
-        int len = wsprintfA(buf, "[%lu] %s\r\n", GetCurrentProcessId(), s);
-        DWORD written = 0;
-        WriteFile(h, buf, len, &written, nullptr);
-        CloseHandle(h);
+static std::wstring FixedLogPath() {
+    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v2.txt";
+}
+static void WriteLogFixed(const std::wstring& s) {
+    AcquireSRWLockExclusive(&g_logLock);
+    g_logPath = FixedLogPath();
+    ReleaseSRWLockExclusive(&g_logLock);
+    AppendLog(s);
+}
+
+using PFN_IXDE = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWSTR);
+
+static DWORD WINAPI InitThreadProc(LPVOID) {
+    Sleep(500);
+    WriteLogFixed(L"[InitThread] 在 explorer 进程内启动，PID=" + std::to_wstring(GetCurrentProcessId()));
+
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    WriteLogFixed(L"[InitThread] CoInitializeEx hr=" + FormatHex(hrCo));
+
+    // 1. 在当前进程（explorer）内注册 COM 类工厂（内存注册，不依赖注册表）
+    winrt::com_ptr<IClassFactory> factory = winrt::make_self<SimpleFactory<TapObject>>();
+    DWORD cookie = 0;
+    HRESULT hrReg = CoRegisterClassObject(CLSID_TMProbeTap, factory.get(), CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie);
+    WriteLogFixed(L"[InitThread] CoRegisterClassObject hr=" + FormatHex(hrReg) + L" cookie=" + std::to_wstring(cookie));
+
+    // 2. 同时在 explorer 内调用 InitializeXamlDiagnosticsEx（第3、6参数传 nullptr）
+    HMODULE wux = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!wux) {
+        WriteLogFixed(L"[InitThread] LoadLibrary Windows.UI.Xaml.dll 失败");
+        return 1;
     }
+    auto ixde = reinterpret_cast<PFN_IXDE>(GetProcAddress(wux, "InitializeXamlDiagnosticsEx"));
+    if (!ixde) {
+        WriteLogFixed(L"[InitThread] GetProcAddress ixde 失败");
+        return 1;
+    }
+    wchar_t location[MAX_PATH]{};
+    GetModuleFileNameW(g_moduleHandle, location, MAX_PATH);
+    WriteLogFixed(L"[InitThread] 自身路径=" + std::wstring(location));
+
+    HRESULT hrIxde = E_FAIL;
+    __try {
+        hrIxde = ixde(L"VisualDiagConnection1", GetCurrentProcessId(), nullptr, location, CLSID_TMProbeTap, nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hrIxde = static_cast<HRESULT>(0xE0000002);
+    }
+    WriteLogFixed(L"[InitThread] ixde 返回 hr=" + FormatHex(hrIxde));
+    return 0;
 }
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_moduleHandle = hModule;
         DisableThreadLibraryCalls(hModule);
-        WriteEarlyAscii("TMProbeTap DLL_PROCESS_ATTACH");
+        HANDLE hThread = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
+        if (hThread) CloseHandle(hThread);
     }
     return TRUE;
 }
