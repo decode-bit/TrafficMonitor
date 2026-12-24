@@ -794,7 +794,7 @@ void CTaskBarDlg::CalculateWindowSize()
     auto item_order{ theApp.m_taskbar_data.item_order.GetAllDisplayItemsWithOrder() };
     for (const auto& item : item_order)
     {
-        if (theApp.IsTaksbarItemDisplayed(item))
+        if (ShouldIncludeItemForTaskbar(item))
         {
             ItemWidthInfo width_info = item;
             width_info.item_width = item_widths[item];

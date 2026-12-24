@@ -1,140 +1,237 @@
 ﻿#include "stdafx.h"
 #include "Win11TaskbarDlg.h"
 #include "WindowsSettingHelper.h"
+#include <vector>
+#include <set>
 
 CWin11TaskbarDlg::~CWin11TaskbarDlg()
 {
     m_avoid_helper.Stop();
 }
 
-void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
+// 计算原版首选原位的客户区 left（每次都根据给定 width 独立计算，绝不使用上次移动后残留的 m_rect.left）
+int CWin11TaskbarDlg::CalcOriginClientLeft(int width, const CRect& rcNotifyScr) const
 {
-    ::GetWindowRect(m_hNotify, m_rcNotify);
-    ::GetWindowRect(m_hStart, m_rcStart);
-    m_rcStart.MoveToXY(m_rcStart.left - m_rcTaskbar.left, m_rcStart.top - m_rcTaskbar.top);
-
-    //设置窗口大小
-    m_rect.right = m_rect.left + m_window_width;
-    m_rect.bottom = m_rect.top + m_window_height;
-    bool origin_pos_updated = (force_adjust || m_rcNotify.Width() != m_last_notify_width || m_rcStart.left != m_last_start_pos);
-    int notify_x_pos = m_rcNotify.left;
-    if (origin_pos_updated)   //如果最小化窗口的宽度改变了，重新设置任务栏窗口的位置
+    int notify_scr_x = (rcNotifyScr.Width() > 0) ? rcNotifyScr.left : 0;
+    if (notify_scr_x == 0)
     {
-        m_last_notify_width = m_rcNotify.Width();
-        m_last_start_pos = m_rcStart.left;
-        //任务窗口显示在右侧时，或者Windows11下任务栏左对齐时
-        //（Windows11下，如果任务栏设置为左对齐，即使在“任务栏窗口设置”中设置了任务窗口显示在左边，窗口仍然显示在右边）
-        if (!theApp.m_taskbar_data.tbar_wnd_on_left || !CWindowsSettingHelper::IsTaskbarCenterAlign())
-        {
-            ////靠近任务栏图标的情况
-            //if (theApp.m_taskbar_data.tbar_wnd_snap && IsTaskbarCloseToIconEnable(theApp.m_taskbar_data.tbar_wnd_on_left))
-            //{
-            //    m_rect.MoveToX(m_rcMin.right + 2);
-            //}
-            ////靠近通知区的情况
-            //else
-            //{
-            //通知区窗口的水平位置
-            //没有获取到通知区位置的情况
-            if (notify_x_pos == 0)
-            {
-                //Win11副屏没有通知区窗口，这里使用固定的值（88像素的系统时间区域）
-                if (m_is_secondary_display)
-                    notify_x_pos = m_rcTaskbar.Width() - DPI(88);
-                //如果不是副屏，但是仍然没有获取到通知区域的位置，使用配置文件中taskbar_right_space_win11指定的值
-                else
-                    notify_x_pos = m_rcTaskbar.Width() - DPI(theApp.m_taskbar_data.taskbar_right_space_win11);
-            }
-            //如果显示了小组件，并且任务栏靠左显示，则留出小组件的位置
-            if (theApp.m_taskbar_data.avoid_overlap_with_widgets && CWindowsSettingHelper::IsTaskbarWidgetsBtnShown() && !CWindowsSettingHelper::IsTaskbarCenterAlign())
-                m_rect.MoveToX(notify_x_pos - m_rect.Width() + 2 - DPI(theApp.m_taskbar_data.taskbar_left_space_win11));
-            else
-                m_rect.MoveToX(notify_x_pos - m_rect.Width() + 2);
-            //}
-        }
-        //任务栏窗口显示在左侧时
+        if (m_is_secondary_display)
+            notify_scr_x = m_rcTaskbar.right - DPI(88);
         else
-        {
-            //靠近“开始”按钮
-            if (theApp.m_taskbar_data.tbar_wnd_snap)
-            {
-                m_rect.MoveToX(m_rcStart.left - m_rect.Width() - 2);
-            }
-            //靠近最左侧
-            else
-            {
-                if (CWindowsSettingHelper::IsTaskbarWidgetsBtnShown())
-                    m_rect.MoveToX(2 + DPI(theApp.m_taskbar_data.taskbar_left_space_win11));
-                else
-                    m_rect.MoveToX(2);
-            }
-        }
-        //水平偏移
-        m_rect.MoveToX(m_rect.left + DPI(theApp.m_taskbar_data.window_offset_left));
-        ////确保水平方向不超出屏幕边界
-        //if (m_rect.left < 0)
-        //    m_rect.MoveToX(0);
-        //if (m_rcTaskbar.Width() > m_rect.Width() && m_rect.right > m_rcTaskbar.Width())
-        //    m_rect.MoveToX(m_rcTaskbar.Width() - m_rect.Width());
-
-        //设置任务栏窗口的垂直位置
-        //注：这里加上(m_rcTaskbar.Height() - rcStart.Height())用于修正Windows11 build 22621版本后触屏设备任务栏窗口位置不正确的问题。
-        //在这种情况下m_rcTaskbar的高度要大于m_rcBar的高度，正常情况下，它们的高度相同
-        //但是当任务栏上没有任何图标时，m_rcBar的高度会变为0，因此使用rcStart代替
-        m_rect.MoveToY((m_rcStart.Height() - m_rect.Height()) / 2 + (m_rcTaskbar.Height() - m_rcStart.Height()) + DPI(theApp.m_taskbar_data.window_offset_top));
-        ////确保垂直方向不超出屏幕边界
-        //if (m_rect.top < 0)
-        //    m_rect.MoveToY(0);
-        //if (m_rcTaskbar.Height() > m_rect.Height() && m_rect.bottom > m_rcTaskbar.Height())
-        //    m_rect.MoveToY(m_rcTaskbar.Height() - m_rect.Height());
-
+            notify_scr_x = m_rcTaskbar.right - DPI(theApp.m_taskbar_data.taskbar_right_space_win11);
     }
+    int notify_rel = notify_scr_x - m_rcTaskbar.left;
 
-    if (theApp.m_taskbar_data.auto_avoid_overlap && m_window_width > 0)
+    int client_x{ 0 };
+    if (!theApp.m_taskbar_data.tbar_wnd_on_left || !CWindowsSettingHelper::IsTaskbarCenterAlign())
     {
-        // 开启智能避让：上方原版公式得到的 m_rect.left 作为“首选原位”（包含用户水平偏移等设置）
-        int origin_left = m_rect.left;
-        // 若用户主动改变了手动水平偏移（与窗口宽度微变区分），重置避让状态立即重新评估
-        if (m_last_origin_left != -1)
-        {
-            int diff = origin_left - m_last_origin_left;
-            if (diff < 0) diff = -diff;
-            if (diff > DPI(10))
-                m_avoid_helper.ResetState();
-        }
-        m_last_origin_left = origin_left;
-
-        int bound_left = DPI(4);
-        int bound_right{ 0 };
-        if (m_rcNotify.left != 0)
-            bound_right = (m_rcNotify.left - m_rcTaskbar.left) + 2;
+        if (theApp.m_taskbar_data.avoid_overlap_with_widgets && CWindowsSettingHelper::IsTaskbarWidgetsBtnShown() && !CWindowsSettingHelper::IsTaskbarCenterAlign())
+            client_x = notify_rel - width + 2 - DPI(theApp.m_taskbar_data.taskbar_left_space_win11);
         else
-            bound_right = notify_x_pos + 2;
-        if (bound_right <= bound_left)
-            bound_right = m_rcTaskbar.Width();
-
-        int target_left = m_avoid_helper.Compute(origin_left, m_window_width, bound_left, bound_right,
-            theApp.m_taskbar_data.auto_avoid_scope, DPI(4));
-        m_rect.MoveToX(target_left);
-
-        // 只有位置或尺寸真正发生变化才移动窗口，避免每 100ms 无意义重绘
-        if (force_adjust || !m_has_last_moved_rect || m_last_moved_rect.left != m_rect.left
-            || m_last_moved_rect.Width() != m_rect.Width() || m_last_moved_rect.top != m_rect.top)
-        {
-            MoveWindow(m_rect);
-            m_last_moved_rect = m_rect;
-            m_has_last_moved_rect = true;
-        }
+            client_x = notify_rel - width + 2;
     }
     else
     {
-        // 关闭自动避让：完全保持原版行为
+        if (theApp.m_taskbar_data.tbar_wnd_snap)
+        {
+            client_x = m_rcStart.left - width - 2;
+        }
+        else
+        {
+            if (CWindowsSettingHelper::IsTaskbarWidgetsBtnShown())
+                client_x = 2 + DPI(theApp.m_taskbar_data.taskbar_left_space_win11);
+            else
+                client_x = 2;
+        }
+    }
+
+    client_x += DPI(theApp.m_taskbar_data.window_offset_left);
+    return client_x;
+}
+
+void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
+{
+    ::GetWindowRect(m_hTaskbar, m_rcTaskbar);
+    ::GetWindowRect(m_hNotify, m_rcNotify);
+    if (m_hStart != nullptr && ::IsWindow(m_hStart))
+        ::GetWindowRect(m_hStart, m_rcStart);
+    else
+        m_rcStart = CRect(m_rcTaskbar.left, m_rcTaskbar.top, m_rcTaskbar.left + 1, m_rcTaskbar.bottom);
+
+    CRect rcNotifyScr{ m_rcNotify };
+
+    // 与原版一致的相对坐标（用于 m_rcStart 及垂直偏移）
+    m_rcStart.MoveToXY(m_rcStart.left - m_rcTaskbar.left, m_rcStart.top - m_rcTaskbar.top);
+    m_rect.right = m_rect.left + m_window_width;
+    m_rect.bottom = m_rect.top + m_window_height;
+    bool origin_pos_updated = (force_adjust || m_rcNotify.Width() != m_last_notify_width || m_rcStart.left != m_last_start_pos);
+
+    auto applyVerticalClientPos = [&]()
+    {
+        m_rect.MoveToY((m_rcStart.Height() - m_rect.Height()) / 2 + (m_rcTaskbar.Height() - m_rcStart.Height()) + DPI(theApp.m_taskbar_data.window_offset_top));
+        m_rect.right = m_rect.left + m_window_width;
+        m_rect.bottom = m_rect.top + m_window_height;
+    };
+
+    // 关闭自动避让（或非常规竖直任务栏）：恢复用户原配置显示，完全走原版逻辑
+    if (!theApp.m_taskbar_data.auto_avoid_overlap || !IsTasksbarOnTopOrBottom())
+    {
         m_avoid_helper.ResetState();
         m_has_last_moved_rect = false;
-        m_last_origin_left = -1;
+        if (m_has_effective_item_override)
+        {
+            m_has_effective_item_override = false;
+            CalculateWindowSize();
+        }
+        if (m_auto_hidden_by_crowd)
+        {
+            ShowWindow(SW_SHOWNOACTIVATE);
+            m_auto_hidden_by_crowd = false;
+            origin_pos_updated = true;
+        }
+
         if (origin_pos_updated)
+        {
+            m_last_notify_width = m_rcNotify.Width();
+            m_last_start_pos = m_rcStart.left;
+            int origin_client_left = CalcOriginClientLeft(m_window_width, rcNotifyScr);
+            m_rect.MoveToX(origin_client_left);
+            applyVerticalClientPos();
             MoveWindow(m_rect);
+        }
+        return;
     }
+
+    // ================= 开启智能避让：绝不遮挡任务栏图标和其他窗口 =================
+    POINT ptOrg{ m_rcTaskbar.left, m_rcTaskbar.top };
+    HWND hParent = ::GetParent(m_hWnd);
+    if (hParent != nullptr)
+        ::ClientToScreen(hParent, &ptOrg);
+
+    int bound_screen_left = m_rcTaskbar.left + DPI(2);
+    int bound_screen_right = (rcNotifyScr.Width() > 0) ? (rcNotifyScr.left + DPI(2)) : (m_rcTaskbar.right - DPI(theApp.m_taskbar_data.taskbar_right_space_win11));
+    if (bound_screen_right <= bound_screen_left + DPI(20))
+        bound_screen_right = m_rcTaskbar.right - DPI(200);
+
+    CRect rcCurScr{};
+    ::GetWindowRect(m_hWnd, &rcCurScr);
+    int cur_screen_left = rcCurScr.left;
+
+    DisplayItemSet origSet = theApp.m_taskbar_data.display_item;
+    if (origSet.IsEmpty())
+        origSet.Add(TDI_UP);
+
+    std::vector<DisplayItemSet> cands;
+    cands.push_back(origSet);
+
+    // 拥挤模式 0：自动精简内容以塞进空位（仅在没有启用插件显示项时进行）
+    if (theApp.m_taskbar_data.auto_avoid_crowded_mode == 0 && theApp.m_taskbar_data.plugin_display_item.data().empty())
+    {
+        std::vector<DisplayItem> orderedChecked;
+        auto itemOrder = theApp.m_taskbar_data.item_order.GetAllDisplayItemsWithOrder();
+        for (const auto& item : itemOrder)
+        {
+            if (!item.IsPlugin() && origSet.Contains(item.ItemType()))
+                orderedChecked.push_back(item.ItemType());
+        }
+        if (orderedChecked.empty())
+        {
+            const DisplayItem fallbackOrder[] = { TDI_DOWN, TDI_UP, TDI_CPU, TDI_MEMORY };
+            for (DisplayItem t : fallbackOrder)
+                if (origSet.Contains(t)) orderedChecked.push_back(t);
+        }
+
+        std::set<int> seenKeys;
+        seenKeys.insert(origSet.ToInt());
+
+        auto tryAddCand = [&](const DisplayItemSet& s)
+        {
+            if (!s.IsEmpty() && seenKeys.find(s.ToInt()) == seenKeys.end())
+            {
+                seenKeys.insert(s.ToInt());
+                cands.push_back(s);
+            }
+        };
+
+        DisplayItemSet netSet;
+        for (DisplayItem t : orderedChecked)
+        {
+            if (t == TDI_UP || t == TDI_DOWN || t == TDI_TOTAL_SPEED)
+                netSet.Add(t);
+        }
+        tryAddCand(netSet);
+
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            for (DisplayItem t : orderedChecked)
+            {
+                bool isNet = (t == TDI_UP || t == TDI_DOWN || t == TDI_TOTAL_SPEED);
+                if ((pass == 0 && isNet) || (pass == 1 && !isNet))
+                    tryAddCand(DisplayItemSet{ t });
+            }
+        }
+    }
+
+    for (const auto& cand : cands)
+    {
+        int candKey = cand.ToInt();
+        bool needOverride = (candKey != origSet.ToInt());
+        bool curOverride = m_has_effective_item_override;
+        int curOverrideKey = m_effective_display_item.ToInt();
+        if (curOverride != needOverride || (needOverride && curOverrideKey != candKey))
+        {
+            m_has_effective_item_override = needOverride;
+            m_effective_display_item = cand;
+            CalculateWindowSize();
+        }
+
+        int origin_client_left = CalcOriginClientLeft(m_window_width, rcNotifyScr);
+        int origin_screen_left = origin_client_left + ptOrg.x;
+
+        bool hasPlace{ false };
+        int target_screen_left = m_avoid_helper.Compute(origin_screen_left, m_window_width,
+            bound_screen_left, bound_screen_right, theApp.m_taskbar_data.auto_avoid_scope, DPI(4),
+            cur_screen_left, hasPlace);
+
+        if (hasPlace)
+        {
+            bool justRestored = m_auto_hidden_by_crowd;
+            if (m_auto_hidden_by_crowd)
+            {
+                ShowWindow(SW_SHOWNOACTIVATE);
+                m_auto_hidden_by_crowd = false;
+            }
+
+            applyVerticalClientPos();
+            m_rect.MoveToX(target_screen_left - ptOrg.x);
+            m_rect.right = m_rect.left + m_window_width;
+
+            if (force_adjust || justRestored || origin_pos_updated || !m_has_last_moved_rect
+                || m_last_moved_rect.left != m_rect.left || m_last_moved_rect.Width() != m_rect.Width()
+                || m_last_moved_rect.top != m_rect.top || m_last_moved_rect.Height() != m_rect.Height())
+            {
+                MoveWindow(m_rect);
+                m_last_moved_rect = m_rect;
+                m_has_last_moved_rect = true;
+            }
+            Invalidate(FALSE);
+            return;
+        }
+    }
+
+    // 所有候选都放不下：恢复配置干净状态并暂时隐藏窗口，绝不在任何按钮上重叠显示
+    if (m_has_effective_item_override)
+    {
+        m_has_effective_item_override = false;
+        CalculateWindowSize();
+    }
+    if (::IsWindowVisible(m_hWnd) || !m_auto_hidden_by_crowd)
+    {
+        ShowWindow(SW_HIDE);
+        m_auto_hidden_by_crowd = true;
+    }
+    m_avoid_helper.ResetState();
+    m_has_last_moved_rect = false;
 }
 
 void CWin11TaskbarDlg::InitTaskbarWnd()

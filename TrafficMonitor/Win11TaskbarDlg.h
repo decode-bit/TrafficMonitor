@@ -24,7 +24,9 @@ private:
     CTaskbarAvoidHelper m_avoid_helper;
     CRect m_last_moved_rect;
     bool m_has_last_moved_rect{ false };
-    int m_last_origin_left{ -1 };
+    bool m_auto_hidden_by_crowd{ false };   //窗口当前是否因“拥挤放不下”被我们自动隐藏
+
+    int CalcOriginClientLeft(int width, const CRect& rcNotifyScr) const;
 
     // 通过 CTaskBarDlg 继承
     void CheckTaskbarOnTopOrBottom() override;

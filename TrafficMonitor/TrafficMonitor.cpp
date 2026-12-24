@@ -238,6 +238,7 @@ void CTrafficMonitorApp::LoadConfig()
     m_taskbar_data.window_offset_left = ini.GetInt(L"task_bar", L"window_offset_left", 0);
     m_taskbar_data.auto_avoid_overlap = ini.GetBool(L"task_bar", L"auto_avoid_overlap", true);
     m_taskbar_data.auto_avoid_scope = ini.GetInt(L"task_bar", L"auto_avoid_scope", 0);
+    m_taskbar_data.auto_avoid_crowded_mode = ini.GetInt(L"task_bar", L"auto_avoid_crowded_mode", 0);
     m_taskbar_data.ValidItemSpace();
     m_taskbar_data.ValidWindowOffsetTop();
     m_taskbar_data.ValidWindowOffsetLeft();
@@ -407,6 +408,7 @@ void CTrafficMonitorApp::SaveConfig()
     ini.WriteInt(L"task_bar", L"window_offset_left", m_taskbar_data.window_offset_left);
     ini.WriteBool(L"task_bar", L"auto_avoid_overlap", m_taskbar_data.auto_avoid_overlap);
     ini.WriteInt(L"task_bar", L"auto_avoid_scope", m_taskbar_data.auto_avoid_scope);
+    ini.WriteInt(L"task_bar", L"auto_avoid_crowded_mode", m_taskbar_data.auto_avoid_crowded_mode);
     ini.WriteBool(L"task_bar", L"avoid_overlap_with_widgets", m_taskbar_data.avoid_overlap_with_widgets);
     ini.WriteInt(L"task_bar", L"taskbar_left_space_win11", m_taskbar_data.taskbar_left_space_win11);
     ini.WriteInt(L"task_bar", L"taskbar_right_space_win11", m_taskbar_data.taskbar_right_space_win11);

@@ -1,4 +1,5 @@
-﻿#pragma once
+﻿#include "DisplayItem.h"
+#pragma once
 #include "Common.h"
 #include "afxwin.h"
 #include "DrawCommon.h"
@@ -137,6 +138,16 @@ protected:
     };
 
     std::vector<ItemWidthInfo> m_item_widths;   //任务栏窗口实际显示的每个部分的宽度
+
+    // 临时生效的内置显示项目覆盖（仅用于Win11任务栏拥挤时自动精简显示，绝不修改 theApp.m_taskbar_data 配置）
+    bool m_has_effective_item_override{ false };
+    DisplayItemSet m_effective_display_item;
+    bool ShouldIncludeItemForTaskbar(CommonDisplayItem item) const
+    {
+        if (m_has_effective_item_override)
+            return !item.IsPlugin() && m_effective_display_item.Contains(item.ItemType());
+        return theApp.IsTaksbarItemDisplayed(item);
+    }
     std::map<CommonDisplayItem, CRect> m_item_rects;    //任务栏窗口每个部分的矩形区域
     CommonDisplayItem m_clicked_item;           //鼠标点击的任务栏项目
 

@@ -326,6 +326,7 @@ struct TaskBarSettingData : public PublicSettingData
     int window_offset_left{};           //任务栏窗口左侧边距
     bool auto_avoid_overlap{ true };     //自动避让任务栏图标和其他程序窗口（Win11）
     int auto_avoid_scope{ 0 };           //避让偏好：0=原位优先就近找空位，1=优先左侧空位，2=优先右侧空位
+    int auto_avoid_crowded_mode{ 0 };     //拥挤放不下时：0=自动精简显示内容以塞进空位，1=保持原内容放不下时隐藏
     void ValidItemSpace();
     void ValidVerticalMargin();
     void ValidWindowOffsetTop();

@@ -16,12 +16,12 @@ struct CTaskbarAvoidHelper::SharedContext
 {
     HWND h_taskbar{ nullptr };
     HWND h_self{ nullptr };
-    HANDLE stop_event{ nullptr };      // 手动重置事件，用于停止时立即唤醒后台等待
+    HANDLE stop_event{ nullptr };
     std::atomic<bool> stop_flag{ false };
 
-    std::mutex mtx;                    // 保护 obstacles 与 last_update_tick
-    std::vector<std::pair<int, int>> obstacles; // 相对任务栏左边缘的占用区间 [L, R]
-    ULONGLONG last_update_tick{ 0 };   // 最后一次成功完成探测的 GetTickCount64()
+    std::mutex mtx;
+    std::vector<std::pair<int, int>> obstacles; // 屏幕绝对坐标区间 [L, R]
+    ULONGLONG last_update_tick{ 0 };
 
     ~SharedContext()
     {
@@ -34,13 +34,12 @@ struct CTaskbarAvoidHelper::SharedContext
 };
 
 #ifndef COMPILE_FOR_WINXP
-
 namespace
 {
-    void PushInterval(std::vector<std::pair<int, int>>& out, int left_rel, int right_rel)
+    void PushInterval(std::vector<std::pair<int, int>>& out, int left_scr, int right_scr)
     {
-        if (right_rel > left_rel)
-            out.emplace_back(left_rel, right_rel);
+        if (right_scr > left_scr)
+            out.emplace_back(left_scr, right_scr);
     }
 
     bool StartsWithNoCase(const std::wstring& s, const wchar_t* prefix)
@@ -63,7 +62,6 @@ namespace
         std::vector<std::pair<int, int>>* p_out{ nullptr };
     };
 
-    // 检查一个 Win32 窗口是否为“第三方程序嵌入任务栏的窗口”，若是则加入占用列表
     void InspectThirdPartyWindow(HWND hwnd, Win32EnumContext& ctx)
     {
         if (hwnd == nullptr || hwnd == ctx.h_self)
@@ -75,9 +73,8 @@ namespace
         if (::GetClassNameW(hwnd, cls, 128) <= 0)
             return;
 
-        // 排除临时弹层：工具提示、右键菜单、任务栏缩略图预览等，避免鼠标划过导致窗口频繁避让
         std::wstring wcls(cls);
-        if (wcls == L"tooltips_class32" || wcls == L"#32768" || wcls == L"TaskListThumbnailWnd"
+        if (wcls == L"#32770" || wcls == L"tooltips_class32" || wcls == L"#32768" || wcls == L"TaskListThumbnailWnd"
             || wcls == L"Progman" || wcls == L"WorkerW" || wcls == L"Shell_TrayWnd"
             || wcls == L"Shell_SecondaryTrayWnd" || StartsWithNoCase(wcls, L"Windows.UI.Core.")
             || wcls == L"XamlExplorerHostIslandWindow" || wcls == L"WindowsInternal.ComposableShell.Experiences.TextInput.InputApp")
@@ -99,26 +96,23 @@ namespace
         if (w <= 0 || h <= 0 || taskbar_w <= 0 || taskbar_h <= 0)
             return;
 
-        // 垂直范围必须基本落在任务栏条带内（允许上下各超出 1/4 任务栏高度），排除正常应用大窗口
         int band_top = ctx.rc_taskbar.top - taskbar_h / 4;
         int band_bottom = ctx.rc_taskbar.bottom + taskbar_h / 4;
         if (r.top < band_top || r.bottom > band_bottom)
             return;
 
-        // 排除超宽的桌面透明覆盖层（宽度超过任务栏 45% 视为覆盖层，不作避让对象）
         if (w > taskbar_w * 45 / 100 || w < taskbar_h / 3)
             return;
 
-        // 必须在通知区左侧的任务栏区域内
         if (r.left >= ctx.notify_left_screen - ctx.margin_x)
             return;
         if (r.right <= ctx.rc_taskbar.left)
             return;
 
-        int left_rel = (std::max)(static_cast<int>(r.left), static_cast<int>(ctx.rc_taskbar.left)) - static_cast<int>(ctx.rc_taskbar.left);
-        int right_rel = (std::min)(static_cast<int>(r.right), ctx.notify_left_screen - ctx.margin_x) - static_cast<int>(ctx.rc_taskbar.left);
+        int left_scr = (std::max)(static_cast<int>(r.left), static_cast<int>(ctx.rc_taskbar.left));
+        int right_scr = (std::min)(static_cast<int>(r.right), ctx.notify_left_screen - ctx.margin_x);
         if (ctx.p_out != nullptr)
-            PushInterval(*ctx.p_out, left_rel, right_rel);
+            PushInterval(*ctx.p_out, left_scr, right_scr);
     }
 
     static BOOL CALLBACK EnumThirdPartyChildProc(HWND hwnd, LPARAM lParam)
@@ -137,35 +131,23 @@ namespace
         return TRUE;
     }
 
-    // 通过 UI Automation 读取任务栏按钮的真实边界（XAML 绘制的按钮没有独立 HWND，只能用 UIA 读取）
-    void CollectUiaButtonRects(IUIAutomation* pAuto, HWND h_taskbar, const RECT& rc_taskbar, int notify_left_screen, int margin_x,
+    // 使用 UIA 缓存请求一次批量拉取按钮属性（避免逐个属性跨进程 RPC 往返造成的秒级延迟）
+    void CollectUiaButtonRectsCached(IUIAutomation* pAuto, IUIAutomationElement* pRoot, IUIAutomationCondition* pCond,
+        IUIAutomationCacheRequest* pCache, const RECT& rc_taskbar, int notify_left_screen, int margin_x,
         std::vector<std::pair<int, int>>& out)
     {
-        if (pAuto == nullptr || h_taskbar == nullptr)
-            return;
-
-        CComPtr<IUIAutomationElement> pRoot;
-        if (FAILED(pAuto->ElementFromHandle(h_taskbar, &pRoot)) || pRoot == nullptr)
-            return;
-
-        CComPtr<IUIAutomationCondition> pCond;
-        VARIANT condVal;
-        ::VariantInit(&condVal);
-        condVal.vt = VT_I4;
-        condVal.lVal = 50000L; // UIA_ButtonControlTypeId (ControlType=Button)
-        HRESULT hr_cond = pAuto->CreatePropertyCondition(UIA_ControlTypePropertyId, condVal, &pCond);
-        ::VariantClear(&condVal);
-        if (FAILED(hr_cond) || pCond == nullptr)
+        if (pAuto == nullptr || pRoot == nullptr || pCond == nullptr || pCache == nullptr)
             return;
 
         CComPtr<IUIAutomationElementArray> pArray;
-        if (FAILED(pRoot->FindAll(TreeScope_Descendants, pCond, &pArray)) || pArray == nullptr)
+        if (FAILED(pRoot->FindAllBuildCache(TreeScope_Descendants, pCond, pCache, &pArray)) || pArray == nullptr)
             return;
 
         int count{ 0 };
         if (FAILED(pArray->get_Length(&count)) || count <= 0)
             return;
 
+        int taskbar_h = rc_taskbar.bottom - rc_taskbar.top;
         for (int i = 0; i < count; ++i)
         {
             CComPtr<IUIAutomationElement> pEl;
@@ -173,52 +155,67 @@ namespace
                 continue;
 
             BOOL is_offscreen{ FALSE };
-            if (FAILED(pEl->get_CurrentIsOffscreen(&is_offscreen)) || is_offscreen)
+            if (FAILED(pEl->get_CachedIsOffscreen(&is_offscreen)) || is_offscreen)
                 continue;
 
-            // 原生 IUIAutomationElement::get_CurrentBoundingRectangle 返回屏幕物理像素 RECT
             RECT r{};
-            if (FAILED(pEl->get_CurrentBoundingRectangle(&r)))
+            if (FAILED(pEl->get_CachedBoundingRectangle(&r)))
                 continue;
             if ((r.right - r.left) <= 4 || (r.bottom - r.top) <= 4)
                 continue;
 
             double cy = (r.top + r.bottom) / 2.0;
-            if (cy <= rc_taskbar.top || cy >= rc_taskbar.bottom)
+            if (cy <= rc_taskbar.top - taskbar_h / 8 || cy >= rc_taskbar.bottom + taskbar_h / 8)
                 continue;
             if (r.left >= notify_left_screen - margin_x)
                 continue;
 
-            // 排除系统托盘区域按钮（双重保险，避免托盘图标被当作需要避让的目标）
             CComBSTR bstrAid;
-            pEl->get_CurrentAutomationId(&bstrAid);
+            pEl->get_CachedAutomationId(&bstrAid);
             std::wstring aid(bstrAid.m_str != nullptr ? bstrAid.m_str : L"");
             if (StartsWithNoCase(aid, L"SystemTray") || StartsWithNoCase(aid, L"NotifyItem"))
                 continue;
 
             CComBSTR bstrCls;
-            pEl->get_CurrentClassName(&bstrCls);
+            pEl->get_CachedClassName(&bstrCls);
             std::wstring cls(bstrCls.m_str != nullptr ? bstrCls.m_str : L"");
-            if (cls == L"#32770") // 对话框窗口类（排除自身或其他浮窗）
+            if (cls == L"#32770")
                 continue;
 
-            int taskbar_w = static_cast<int>(rc_taskbar.right - rc_taskbar.left);
-            int left_rel = static_cast<int>(r.left - rc_taskbar.left);
-            int right_rel = static_cast<int>(r.right - rc_taskbar.left);
-            if (left_rel < 0) left_rel = 0;
-            if (right_rel > taskbar_w) right_rel = taskbar_w;
-            PushInterval(out, left_rel, right_rel);
+            int left_scr = (std::max)(static_cast<int>(r.left), static_cast<int>(rc_taskbar.left));
+            int right_scr = (std::min)(static_cast<int>(r.right), notify_left_screen - margin_x);
+            PushInterval(out, left_scr, right_scr);
         }
     }
 
     void ProbeLoop(std::shared_ptr<CTaskbarAvoidHelper::SharedContext> ctx)
     {
-        // UIA 客户端在 STA 线程中初始化 COM 最稳妥
-        HRESULT hr_com = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        // 后台线程调用跨进程 UIA 必须使用 MTA，STA 无线程消息泵会导致 RPC 卡死/超时
+        HRESULT hr_com = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         bool need_uninit = SUCCEEDED(hr_com);
 
         CComPtr<IUIAutomation> pAuto;
         ::CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation, reinterpret_cast<void**>(&pAuto));
+
+        CComPtr<IUIAutomationCondition> pCond;
+        CComPtr<IUIAutomationCacheRequest> pCache;
+        if (pAuto != nullptr)
+        {
+            VARIANT condVal;
+            ::VariantInit(&condVal);
+            condVal.vt = VT_I4;
+            condVal.lVal = 50000L; // UIA_ButtonControlTypeId
+            pAuto->CreatePropertyCondition(UIA_ControlTypePropertyId, condVal, &pCond);
+            ::VariantClear(&condVal);
+
+            if (SUCCEEDED(pAuto->CreateCacheRequest(&pCache)) && pCache != nullptr)
+            {
+                pCache->AddProperty(UIA_BoundingRectanglePropertyId);
+                pCache->AddProperty(UIA_IsOffscreenPropertyId);
+                pCache->AddProperty(UIA_AutomationIdPropertyId);
+                pCache->AddProperty(UIA_ClassNamePropertyId);
+            }
+        }
 
         DWORD self_pid = ::GetCurrentProcessId();
         DWORD explorer_pid{ 0 };
@@ -228,30 +225,46 @@ namespace
 
         while (!ctx->stop_flag.load())
         {
+            // Explorer 重启后任务栏句柄会变，自动重取
+            HWND h_taskbar_cur = ctx->h_taskbar;
+            if (!::IsWindow(h_taskbar_cur))
+            {
+                h_taskbar_cur = ::FindWindowW(L"Shell_TrayWnd", nullptr);
+                ctx->h_taskbar = h_taskbar_cur;
+                if (h_taskbar_cur != nullptr)
+                    ::GetWindowThreadProcessId(h_taskbar_cur, &explorer_pid);
+            }
+
             RECT rc_taskbar{};
-            if (::IsWindow(ctx->h_taskbar) && ::GetWindowRect(ctx->h_taskbar, &rc_taskbar)
+            if (h_taskbar_cur != nullptr && ::GetWindowRect(h_taskbar_cur, &rc_taskbar)
                 && (rc_taskbar.right - rc_taskbar.left) > 100 && (rc_taskbar.bottom - rc_taskbar.top) > 10)
             {
                 int taskbar_h = rc_taskbar.bottom - rc_taskbar.top;
                 int margin_x = (std::max)(2, taskbar_h / 24);
 
-                HWND h_notify = ::FindWindowExW(ctx->h_taskbar, nullptr, L"TrayNotifyWnd", nullptr);
+                HWND h_notify = ::FindWindowExW(h_taskbar_cur, nullptr, L"TrayNotifyWnd", nullptr);
                 RECT rc_notify{};
                 int notify_left_screen{ 0 };
                 if (h_notify != nullptr && ::GetWindowRect(h_notify, &rc_notify) && rc_notify.right > rc_notify.left)
                     notify_left_screen = rc_notify.left;
                 else
-                    notify_left_screen = rc_taskbar.right - taskbar_h * 3; // 副屏无通知区时的兜底右边界
+                    notify_left_screen = rc_taskbar.right - taskbar_h * 3;
 
                 std::vector<std::pair<int, int>> obstacles;
 
-                // 1. 系统 XAML 任务栏按钮（开始、搜索、小工具、应用任务按钮等）
+                // 1. 系统任务栏按钮（仅保留能放入通知区左侧的部分，区间均为屏幕绝对坐标）
                 if (pAuto != nullptr)
-                    CollectUiaButtonRects(pAuto, ctx->h_taskbar, rc_taskbar, notify_left_screen, margin_x, obstacles);
+                {
+                    CComPtr<IUIAutomationElement> pRoot;
+                    if (SUCCEEDED(pAuto->ElementFromHandle(h_taskbar_cur, &pRoot)) && pRoot != nullptr)
+                    {
+                        CollectUiaButtonRectsCached(pAuto, pRoot, pCond, pCache, rc_taskbar, notify_left_screen, margin_x, obstacles);
+                    }
+                }
 
-                // 2. 其他第三方程序嵌入任务栏的窗口
+                // 2. 第三方程序嵌入任务栏的其他窗口（屏幕绝对坐标）
                 Win32EnumContext enum_ctx;
-                enum_ctx.h_taskbar = ctx->h_taskbar;
+                enum_ctx.h_taskbar = h_taskbar_cur;
                 enum_ctx.h_self = ctx->h_self;
                 enum_ctx.self_pid = self_pid;
                 enum_ctx.explorer_pid = explorer_pid;
@@ -260,7 +273,7 @@ namespace
                 enum_ctx.margin_x = margin_x;
                 enum_ctx.p_out = &obstacles;
 
-                ::EnumChildWindows(ctx->h_taskbar, EnumThirdPartyChildProc, reinterpret_cast<LPARAM>(&enum_ctx));
+                ::EnumChildWindows(h_taskbar_cur, EnumThirdPartyChildProc, reinterpret_cast<LPARAM>(&enum_ctx));
                 ::EnumWindows(EnumThirdPartyTopProc, reinterpret_cast<LPARAM>(&enum_ctx));
 
                 {
@@ -270,18 +283,20 @@ namespace
                 }
             }
 
-            // 等待 1000ms，若收到停止信号则立即退出
+            // 500ms 更新一次，兼顾灵敏度与开销
             if (ctx->stop_event != nullptr)
             {
-                if (::WaitForSingleObject(ctx->stop_event, 1000) == WAIT_OBJECT_0)
+                if (::WaitForSingleObject(ctx->stop_event, 500) == WAIT_OBJECT_0)
                     break;
             }
             else
             {
-                ::Sleep(1000);
+                ::Sleep(500);
             }
         }
 
+        pCache.Release();
+        pCond.Release();
         pAuto.Release();
         if (need_uninit)
             ::CoUninitialize();
@@ -345,7 +360,6 @@ namespace
         return false;
     }
 }
-
 #endif // !COMPILE_FOR_WINXP
 
 CTaskbarAvoidHelper::~CTaskbarAvoidHelper()
@@ -388,16 +402,11 @@ void CTaskbarAvoidHelper::Stop()
 
     if (m_thread.joinable())
     {
-        // 最多等待 800ms；若后台 UIA 查询极端卡顿，则分离线程，线程只操作 shared_ptr 管理的 ctx，不会访问已析构的 this
         HANDLE h = reinterpret_cast<HANDLE>(m_thread.native_handle());
         if (h != nullptr && ::WaitForSingleObject(h, 800) == WAIT_OBJECT_0)
-        {
             m_thread.join();
-        }
         else
-        {
             m_thread.detach();
-        }
     }
 }
 
@@ -406,15 +415,16 @@ void CTaskbarAvoidHelper::ResetState()
     m_anchor_mode = 0;
     m_anchor_pos = 0;
     m_home_idle_since = 0;
-    m_last_fallback_time = 0;
 }
 
-int CTaskbarAvoidHelper::Compute(int origin_left, int width, int bound_left, int bound_right, int scope, int pad)
+int CTaskbarAvoidHelper::Compute(int origin_screen_left, int width, int bound_screen_left, int bound_screen_right,
+    int scope, int pad_px, int cur_screen_left, bool& out_has_place)
 {
-    if (width <= 0 || bound_right - bound_left <= 0)
-        return origin_left;
-    if (pad < 2)
-        pad = 2;
+    out_has_place = false;
+    if (width <= 0 || bound_screen_right <= bound_screen_left)
+        return cur_screen_left;
+    if (pad_px < 2)
+        pad_px = 2;
 
 #ifndef COMPILE_FOR_WINXP
     std::vector<std::pair<int, int>> snapshot;
@@ -426,28 +436,31 @@ int CTaskbarAvoidHelper::Compute(int origin_left, int width, int bound_left, int
         last_tick = m_ctx->last_update_tick;
     }
 
-    // 尚无有效探测数据（刚启动 1 秒内）或探测线程异常停止（超过 15 秒未更新）时，保持原位
+    // 探测数据尚未就绪或超时：先保持当前实际位置（不触发隐藏），数据恢复后下一轮立即修正
     if (last_tick == 0 || (::GetTickCount64() - last_tick) > 15000)
-        return origin_left;
-
-    // 极端情况：可用区域宽度放不下窗口，退化为不越出右侧通知区
-    if (bound_right - bound_left < width)
     {
         m_anchor_mode = 0;
-        int fallback = (std::max)(bound_left, (std::min)(origin_left, bound_right - width));
-        return fallback;
+        out_has_place = true;
+        return cur_screen_left;
     }
 
-    auto ranges = BuildRanges(snapshot, bound_left, bound_right, pad * 2);
+    if (bound_screen_right - bound_screen_left < width)
+    {
+        m_anchor_mode = 0;
+        out_has_place = false;
+        return bound_screen_left;
+    }
+
+    auto ranges = BuildRanges(snapshot, bound_screen_left, bound_screen_right, pad_px * 2);
     ULONGLONG now = ::GetTickCount64();
 
-    int mid_line = (bound_left + bound_right) / 2;
-    bool origin_no_overlap = !HasAnyOverlap(ranges.merged, origin_left, width, pad);
+    int mid_line = (bound_screen_left + bound_screen_right) / 2;
+    bool origin_no_overlap = !HasAnyOverlap(ranges.merged, origin_screen_left, width, pad_px);
     bool origin_match_scope = true;
     if (scope == 1)
-        origin_match_scope = (origin_left + width / 2) < mid_line;
+        origin_match_scope = (origin_screen_left + width / 2) < mid_line;
     else if (scope == 2)
-        origin_match_scope = (origin_left + width / 2) >= mid_line;
+        origin_match_scope = (origin_screen_left + width / 2) >= mid_line;
     bool origin_ok_stay = origin_no_overlap && origin_match_scope;
 
     struct Candidate
@@ -459,26 +472,26 @@ int CTaskbarAvoidHelper::Compute(int origin_left, int width, int bound_left, int
         int dist;
     };
 
-    auto findBestCandidate = [&](int pref_left, Candidate& best) -> bool
+    auto findBestCandidate = [&](Candidate& best) -> bool
     {
         std::vector<Candidate> cands;
         for (const auto& g : ranges.gaps)
         {
             int seg_w = g.second - g.first;
-            if (seg_w < width + 2 * pad)
+            if (seg_w < width + 2 * pad_px)
                 continue;
-            int lo = g.first + pad;
-            int hi = g.second - width - pad;
+            int lo = g.first + pad_px;
+            int hi = g.second - width - pad_px;
             int cx{ 0 }, mode{ 1 }, apos{ 0 };
-            if (g.second <= pref_left + width / 2)
+            if (g.second <= origin_screen_left + width / 2)
             {
-                mode = 2;           // 在首选原位左侧的空位：右边缘锚定，远离左邻抖动，宽度变化向左伸
-                apos = g.second - pad;
+                mode = 2; // 首选原位左侧的空位：右边缘锚定
+                apos = g.second - pad_px;
                 cx = apos - width;
             }
             else
             {
-                mode = 1;           // 在首选原位右侧的空位：左边缘锚定
+                mode = 1; // 首选原位右侧的空位：左边缘锚定
                 apos = lo;
                 cx = apos;
             }
@@ -492,7 +505,7 @@ int CTaskbarAvoidHelper::Compute(int origin_left, int width, int bound_left, int
             else if (scope == 2)
                 tier = (center >= mid_line) ? 0 : 1;
 
-            int dist = (cx > pref_left) ? (cx - pref_left) : (pref_left - cx);
+            int dist = (cx > origin_screen_left) ? (cx - origin_screen_left) : (origin_screen_left - cx);
             cands.push_back({ cx, mode, apos, tier, dist });
         }
 
@@ -517,38 +530,42 @@ int CTaskbarAvoidHelper::Compute(int origin_left, int width, int bound_left, int
 
     auto clampLeft = [&](int pos) -> int
     {
-        int max_left = (std::max)(bound_left, bound_right - width);
-        return (std::max)(bound_left, (std::min)(pos, max_left));
+        int max_left = (std::max)(bound_screen_left, bound_screen_right - width);
+        return (std::max)(bound_screen_left, (std::min)(pos, max_left));
     };
 
     if (m_anchor_mode == 0)
     {
         if (origin_ok_stay)
         {
+            out_has_place = true;
             m_home_idle_since = 0;
-            return origin_left;
+            return clampLeft(origin_screen_left);
         }
 
         Candidate best{};
-        if (findBestCandidate(origin_left, best))
+        if (findBestCandidate(best))
         {
             applyCandidate(best);
+            out_has_place = true;
             return clampLeft((m_anchor_mode == 2) ? (m_anchor_pos - width) : m_anchor_pos);
         }
 
-        // 所有空闲段都放不下整个窗口（按钮排满）时：退回首选原位安静待命，
-        // 不乱跑到屏幕最左边缘压住开始按钮和其他一排按钮；一旦某处腾出完整空位会自动避让过去
-        m_anchor_mode = 0;
-        m_home_idle_since = 0;
-        return clampLeft(origin_left);
+        // 没有任何空位能完整放下该宽度：明确告知放不下（由上层精简或隐藏，绝不原位重叠）
+        out_has_place = false;
+        return clampLeft(cur_screen_left);
     }
     else
     {
-        int cur_left = (m_anchor_mode == 2) ? (m_anchor_pos - width) : m_anchor_pos;
-        if (!HasAnyOverlap(ranges.merged, cur_left, width, pad / 2))
+        int anchored_left = clampLeft((m_anchor_mode == 2) ? (m_anchor_pos - width) : m_anchor_pos);
+        // 优先保持锚点位置（宽度变化时只向一侧伸缩，位置不漂）；若锚点处已被新按钮挤压再看实际当前位置
+        int cur_left = anchored_left;
+        if (HasAnyOverlap(ranges.merged, cur_left, width, pad_px / 2) && !HasAnyOverlap(ranges.merged, cur_screen_left, width, pad_px / 2))
+            cur_left = clampLeft(cur_screen_left);
+
+        if (!HasAnyOverlap(ranges.merged, cur_left, width, pad_px / 2))
         {
-            // 原位持续 5 秒宽敞无冲突且符合偏好时，才自动回原位（滞回防抖，不来回跳）
-            bool home_roomy = origin_ok_stay && !HasAnyOverlap(ranges.merged, origin_left, width, pad * 4);
+            bool home_roomy = origin_ok_stay && !HasAnyOverlap(ranges.merged, origin_screen_left, width, pad_px * 4);
             if (home_roomy)
             {
                 if (m_home_idle_since == 0)
@@ -557,31 +574,34 @@ int CTaskbarAvoidHelper::Compute(int origin_left, int width, int bound_left, int
                 {
                     m_anchor_mode = 0;
                     m_home_idle_since = 0;
-                    return origin_left;
+                    out_has_place = true;
+                    return clampLeft(origin_screen_left);
                 }
             }
             else
             {
                 m_home_idle_since = 0;
             }
-            return clampLeft(cur_left);
+            out_has_place = true;
+            return cur_left;
         }
 
-        // 当前避让位置被新出现的按钮/窗口侵占了，立即寻找下一个不重叠的位置
         Candidate best{};
-        if (findBestCandidate(origin_left, best))
+        if (findBestCandidate(best))
         {
             applyCandidate(best);
+            out_has_place = true;
             return clampLeft((m_anchor_mode == 2) ? (m_anchor_pos - width) : m_anchor_pos);
         }
 
-        // 当前避让位置被新窗口侵占且整条任务栏已无完整空位：退回首选原位待命，等待空位释放
         m_anchor_mode = 0;
         m_home_idle_since = 0;
-        return clampLeft(origin_left);
+        out_has_place = false;
+        return clampLeft(cur_left);
     }
 #else
-    (void)scope; (void)bound_left; (void)bound_right; (void)pad;
-    return origin_left;
+    (void)scope; (void)pad_px; (void)cur_screen_left;
+    out_has_place = true;
+    return origin_screen_left;
 #endif
 }
