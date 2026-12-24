@@ -567,8 +567,6 @@ namespace {
                 }
             }
 
-            size_t nb = visBtns.size();
-
             // 5. 快速一次性收敛闭环（拒绝每轮减一点点导致的蠕动，同时严格防止 180 来回弹振荡）
             // 三条互斥规则：
             //   [规则1] 压缩态（右边缘顶死 targetRightPx）：说明期望总宽 > 可用宽且超出量未知，绝不按 slack 做微小步进，
@@ -624,50 +622,6 @@ namespace {
                     }
                 }
             }
-            for (auto& b : visBtns) {
-                double wpx = b.ActualWidth() * scale;
-                if (wpx >= capPx - 5.0) kCap++;
-            }
-
-            if (static_cast<int>(nb) != g_lastBtnCount) {
-                g_lastBtnCount = static_cast<int>(nb);
-                g_tryFullCapPending = true;
-            }
-
-            double slackPx = targetRightPx - maxBtnRight;
-            ULONGLONG nowT = GetTickCount64();
-            if (nowT >= g_settleUntilTick && nb > 0) {
-                if (g_tryFullCapPending && slackPx > 20.0 && g_btnCapDip < 179.5) {
-                    // 一次性恢复原版上限（每次按钮数变化最多消费一次该标记，绝不反复弹回）
-                    g_btnCapDip = 180.0;
-                    g_tryFullCapPending = false;
-                    g_settleUntilTick = nowT + 550;
-                } else if (slackPx < 6.0 || maxBtnRight > targetRightPx + 1.0) {
-                    // 顶死压缩：一步精确降到可容纳上限，并预留 16px 富余确保落到死区
-                    g_tryFullCapPending = false;
-                    int kUse = (kCap > 0) ? kCap : static_cast<int>((nb + 1) / 2);
-                    if (kUse < 1) kUse = 1;
-                    double targetCap = g_btnCapDip + (slackPx - 16.0) / (kUse * scale);
-                    if (targetCap < 96.0) targetCap = 96.0;
-                    if (targetCap > 180.0) targetCap = 180.0;
-                    if (std::abs(targetCap - g_btnCapDip) >= 0.8) {
-                        g_btnCapDip = targetCap;
-                        g_settleUntilTick = nowT + 550;
-                    }
-                } else if (slackPx > 45.0 && g_btnCapDip < 179.5) {
-                    // 非开关窗口导致的大空档（例如系统重排后），按公式一次升到位，不留大空洞也不多次蠕动
-                    int kUse = (kCap > 0) ? kCap : static_cast<int>((nb + 1) / 2);
-                    if (kUse < 1) kUse = 1;
-                    double targetCap = g_btnCapDip + (slackPx - 20.0) / (kUse * scale);
-                    if (targetCap < 96.0) targetCap = 96.0;
-                    if (targetCap > 180.0) targetCap = 180.0;
-                    if (targetCap - g_btnCapDip >= 0.8) {
-                        g_btnCapDip = targetCap;
-                        g_settleUntilTick = nowT + 550;
-                    }
-                }
-            }
-
             for (auto& b : visBtns) {
                 try {
                     if (std::abs(b.MaxWidth() - g_btnCapDip) > 0.25) {
