@@ -18,12 +18,16 @@
 //   - 不修改任何注册表项（TaskbarGlomLevel 等一概不碰）。
 
 #include <Windows.h>
+#include <oleauto.h>
+#include <UIAutomation.h>
 #include <objbase.h>
 #include <unknwn.h>
 #include <ocidl.h>
 #include <winstring.h>
 #include <Windows.UI.Xaml.h>
 #include <xamlom.h>
+
+#pragma comment(lib, "UIAutomationCore.lib")
 
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -49,7 +53,7 @@ namespace {
         {0xb4e29a10, 0x6f3c, 0x4a5d, {0x9e, 0x12, 0x3c, 0x7a, 0x8b, 0x9d, 0x0e, 0x5f}};
 
     const LONG TM_SHARED_MAGIC = 0x54524D53;
-    const LONG TM_SHARED_VERSION = 2;
+    const LONG TM_SHARED_VERSION = 3;
 
 #pragma pack(push, 4)
     struct TMReserveShared {
@@ -67,6 +71,8 @@ namespace {
         volatile LONG enabled;           // 主程序写入：1=请求开启 0=请求关闭
         volatile LONG reserveWidthPx;    // 主程序写入：TM 窗口宽度（像素）
         volatile LONG tmHeartbeat;       // 主程序写入：主程序心跳
+        volatile LONG taskbarHwndLo;     // 主程序写入：目标任务栏窗口句柄低 32 位
+        volatile LONG taskbarHwndHi;     // 主程序写入：目标任务栏窗口句柄高 32 位
     };
 #pragma pack(pop)
 
@@ -80,7 +86,7 @@ namespace {
             if (p) return true;
             DWORD sid = 0;
             ProcessIdToSessionId(GetCurrentProcessId(), &sid);
-            std::wstring name = L"Local\\TMReserveShared_v2_S" + std::to_wstring(sid);
+            std::wstring name = L"Local\\TMReserveShared_v3_S" + std::to_wstring(sid);
             hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
             if (!hMap) return false;
             p = reinterpret_cast<TMReserveShared*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TMReserveShared)));
@@ -333,8 +339,15 @@ static bool g_cleanedBtnCapsOnce = false;
     static std::atomic<bool> g_hasFrameAtomic{false};
     static std::atomic<bool> g_appliedAtomic{false};
 
+    // 当前模块正在服务的任务栏句柄（主屏 Shell_TrayWnd 或副屏 Shell_SecondaryTrayWnd，由 worker 线程每轮更新）
+    static HWND g_activeTrayHwnd = nullptr;
+    static HWND GetActiveTrayHwnd() {
+        if (g_activeTrayHwnd && IsWindow(g_activeTrayHwnd)) return g_activeTrayHwnd;
+        return FindWindowW(L"Shell_TrayWnd", nullptr);
+    }
+
     static double GetScaleForTray() {
-        HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        HWND hTray = GetActiveTrayHwnd();
         double s = hTray ? (static_cast<double>(GetDpiForWindow(hTray)) / 96.0) : 2.0;
         return s > 0.1 ? s : 2.0;
     }
@@ -342,7 +355,7 @@ static bool g_cleanedBtnCapsOnce = false;
     static bool ScreenRectPx(const FrameworkElement& el, double scale, double& outX, double& outW) {
         outX = 0; outW = 0;
         try {
-            HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+            HWND hTray = GetActiveTrayHwnd();
             if (!hTray) return false;
             RECT tr{};
             if (!GetWindowRect(hTray, &tr)) return false;
@@ -366,16 +379,25 @@ static bool g_cleanedBtnCapsOnce = false;
             double fw = frame.ActualWidth();
             double fh = frame.ActualHeight();
             if (fw <= 0 || fh < 30) return false;
-            if (std::abs(fw * scale - trayWinWidthPx) > 16.0) return false;
+            if (std::abs(fw * scale - trayWinWidthPx) > 24.0) return false;
             return true;
         } catch (...) { return false; }
     }
+
+    static HWND g_locateTrayHwnd = nullptr;
+    static HWND g_baselineTrayHwnd = nullptr;   // 当前 g_trayReservePx 基线是在哪块任务栏测得的
 
     struct LocateParam {
         com_ptr<IXamlDiagnostics> diag;
         std::shared_ptr<TreeSnapshot> snap;
         double scale = 2.0;
         double trayWinWidthPx = 0.0;
+        HWND hTargetTray = nullptr;
+        std::wstring probePrefix;
+        std::vector<std::shared_ptr<FrameworkElement>> cands;
+        std::vector<std::wstring> origNames;
+        std::vector<std::wstring> probeNames;
+        int matchedIndex = -1;
         bool found = false;
     };
 
@@ -385,7 +407,13 @@ static bool g_cleanedBtnCapsOnce = false;
         FrameworkElement rep = FindByName(frame, L"TaskbarFrameRepeater", 0, 6);
         if (!rep) FindRepeaterFallback(frame, rep, 0);
         g_rep = rep ? std::make_shared<FrameworkElement>(rep) : nullptr;
-        g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
+        // 基线常数只在「首次测量」或「切换到另一块目标任务栏」时重测；
+        // 同一任务栏上的窗口原地重建（如动背景透明）绝不重测基线，避免在布局未稳定时采到漂移值。
+        if (g_baselineTrayHwnd != lp->hTargetTray) {
+            g_hasBaseline = false;
+            g_cleanedBtnCapsOnce = false;
+            g_baselineTrayHwnd = lp->hTargetTray;
+        }
         g_applied = false;
         lp->found = true;
         g_hasFrameAtomic.store(true);
@@ -393,9 +421,8 @@ static bool g_cleanedBtnCapsOnce = false;
         return true;
     }
 
-    static void __stdcall LocateFrameProc(void* p) {
+    static void __stdcall CollectCandidatesProc(void* p) {
         auto* lp = static_cast<LocateParam*>(p);
-        lp->found = false;
         try {
             std::vector<InstanceHandle> tf, tbf;
             {
@@ -403,9 +430,16 @@ static bool g_cleanedBtnCapsOnce = false;
                 tf = lp->snap->trayFrames;
                 tbf = lp->snap->taskbarFrames;
             }
+            std::vector<FrameworkElement> rawList;
+            auto pushIfFrame = [&](const FrameworkElement& ch) {
+                try {
+                    if (!ch || SafeClassName(ch) != L"Taskbar.TaskbarFrame") return;
+                    if (!MatchMainFrame(ch, lp->trayWinWidthPx, lp->scale)) return;
+                    rawList.push_back(ch);
+                } catch (...) {}
+            };
 
             for (InstanceHandle h : tf) {
-                if (lp->found) break;
                 try {
                     ::IInspectable* raw = nullptr;
                     if (FAILED(lp->diag->GetIInspectableFromHandle(h, &raw)) || !raw) continue;
@@ -419,15 +453,11 @@ static bool g_cleanedBtnCapsOnce = false;
                     int nc = Media::VisualTreeHelper::GetChildrenCount(parentFe);
                     for (int i = 0; i < nc; ++i) {
                         auto ch = Media::VisualTreeHelper::GetChild(parentFe, i).try_as<FrameworkElement>();
-                        if (ch && SafeClassName(ch) == L"Taskbar.TaskbarFrame") {
-                            if (BindFrameAndRepeater(ch, lp)) return;
-                        }
+                        pushIfFrame(ch);
                     }
                 } catch (...) {}
             }
-
             for (InstanceHandle h : tbf) {
-                if (lp->found) break;
                 try {
                     ::IInspectable* raw = nullptr;
                     if (FAILED(lp->diag->GetIInspectableFromHandle(h, &raw)) || !raw) continue;
@@ -435,16 +465,97 @@ static bool g_cleanedBtnCapsOnce = false;
                     void* abi = nullptr;
                     if (FAILED(ins.get()->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
                     FrameworkElement ch{abi, take_ownership_from_abi};
-                    if (BindFrameAndRepeater(ch, lp)) return;
+                    pushIfFrame(ch);
                 } catch (...) {}
             }
-        } catch (...) {
-            lp->found = false;
+
+            // 按 ABI 指针去重，并打上唯一临时 Name（XAML Name 默认映射为 UIA AutomationId）
+            std::vector<void*> seen;
+            for (auto& ch : rawList) {
+                try {
+                    void* key = winrt::get_abi(ch);
+                    bool dup = false;
+                    for (void* k : seen) { if (k == key) { dup = true; break; } }
+                    if (dup) continue;
+                    seen.push_back(key);
+                    std::wstring orig = ch.Name().c_str();
+                    std::wstring probe = lp->probePrefix + std::to_wstring(lp->cands.size());
+                    ch.Name(probe.c_str());
+                    lp->cands.push_back(std::make_shared<FrameworkElement>(ch));
+                    lp->origNames.push_back(orig);
+                    lp->probeNames.push_back(probe);
+                } catch (...) {}
+            }
+        } catch (...) {}
+    }
+
+    static void __stdcall RestoreCandidateNamesProc(void* p) {
+        auto* lp = static_cast<LocateParam*>(p);
+        for (size_t i = 0; i < lp->cands.size(); ++i) {
+            try {
+                if (lp->cands[i] && *lp->cands[i]) {
+                    const wchar_t* rn = (i < lp->origNames.size() && !lp->origNames[i].empty()) ? lp->origNames[i].c_str() : L"TaskbarFrame";
+                    (*lp->cands[i]).Name(rn);
+                }
+            } catch (...) {}
         }
     }
 
+    static void __stdcall BindChosenFrameProc(void* p) {
+        auto* lp = static_cast<LocateParam*>(p);
+        try {
+            if (lp->matchedIndex >= 0 && lp->matchedIndex < static_cast<int>(lp->cands.size())) {
+                auto cand = lp->cands[lp->matchedIndex];
+                if (cand && *cand) BindFrameAndRepeater(*cand, lp);
+            }
+        } catch (...) { lp->found = false; }
+    }
+
+    // 在 worker 线程（非 UI 线程，无消息钩子重入风险）通过系统 UIA 确认哪个候选 Frame 真正属于目标任务栏 hTargetTray
+    static int FindCandidateIndexViaUia(HWND hTargetTray, const std::vector<std::wstring>& probeNames) {
+        if (!hTargetTray || probeNames.empty()) return -1;
+        int foundIdx = -1;
+        IUIAutomation* pUia = nullptr;
+        IUIAutomationElement* pTrayEl = nullptr;
+        HRESULT hrCoc = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pUia));
+        if (FAILED(hrCoc) || !pUia) return -1;
+
+        if (SUCCEEDED(pUia->ElementFromHandle(hTargetTray, &pTrayEl)) && pTrayEl) {
+            for (int round = 0; round < 5 && foundIdx < 0; ++round) {
+                for (size_t i = 0; i < probeNames.size(); ++i) {
+                    if (probeNames[i].empty()) continue;
+                    IUIAutomationCondition* pC1 = nullptr;
+                    IUIAutomationCondition* pC2 = nullptr;
+                    IUIAutomationCondition* pOr = nullptr;
+                    IUIAutomationElement* pFound = nullptr;
+                    VARIANT v1, v2;
+                    VariantInit(&v1); VariantInit(&v2);
+                    v1.vt = VT_BSTR; v1.bstrVal = SysAllocString(probeNames[i].c_str());
+                    v2.vt = VT_BSTR; v2.bstrVal = SysAllocString(probeNames[i].c_str());
+                    if (SUCCEEDED(pUia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v1, &pC1)) && pC1 &&
+                        SUCCEEDED(pUia->CreatePropertyCondition(UIA_NamePropertyId, v2, &pC2)) && pC2 &&
+                        SUCCEEDED(pUia->CreateOrCondition(pC1, pC2, &pOr)) && pOr) {
+                        if (SUCCEEDED(pTrayEl->FindFirst(TreeScope_Descendants, pOr, &pFound)) && pFound) {
+                            foundIdx = static_cast<int>(i);
+                        }
+                    }
+                    if (pFound) pFound->Release();
+                    if (pOr) pOr->Release();
+                    if (pC2) pC2->Release();
+                    if (pC1) pC1->Release();
+                    VariantClear(&v1); VariantClear(&v2);
+                    if (foundIdx >= 0) break;
+                }
+                if (foundIdx < 0 && round < 4) Sleep(60);
+            }
+        }
+        if (pTrayEl) pTrayEl->Release();
+        pUia->Release();
+        return foundIdx;
+    }
+
     static bool LocateMainFrame() {
-        HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        HWND hTray = GetActiveTrayHwnd();
         if (!hTray || !g_diag) return false;
         RECT rcTray{};
         if (!GetWindowRect(hTray, &rcTray)) return false;
@@ -460,9 +571,35 @@ static bool g_cleanedBtnCapsOnce = false;
         lp.diag = g_diag;
         lp.snap = snap;
         lp.scale = scale;
+        lp.hTargetTray = hTray;
         lp.trayWinWidthPx = static_cast<double>(rcTray.right - rcTray.left);
-        RunOnUiThread(hTray, LocateFrameProc, &lp, 6000);
+        lp.probePrefix = L"TMResProbe_" + std::to_wstring(GetTickCount()) + L"_";
+
+        if (!RunOnUiThread(hTray, CollectCandidatesProc, &lp, 6000)) return false;
+        if (lp.cands.empty()) return false;
+
+        // 在 UI 线程外的 worker 线程执行 UIA 归属确认，绝不绑错屏幕
+        lp.matchedIndex = FindCandidateIndexViaUia(hTray, lp.probeNames);
+        if (lp.matchedIndex < 0 && lp.cands.size() == 1) lp.matchedIndex = 0;   // 只有唯一候选时的安全兜底
+
+        RunOnUiThread(hTray, RestoreCandidateNamesProc, &lp, 3000);
+        if (lp.matchedIndex >= 0) {
+            RunOnUiThread(hTray, BindChosenFrameProc, &lp, 3000);
+        }
         return lp.found;
+    }
+
+    // 切换到另一块目标任务栏显示时，清除旧的 Frame/Repeater 绑定以便重新按新目标任务栏精确定位
+    static void __stdcall ResetFrameStateProc(void* p) {
+        (void)p;
+        try {
+            g_frame = nullptr;
+            g_rep = nullptr;
+            g_applied = false;
+            g_hasBaseline = false;
+            g_hasFrameAtomic.store(false);
+            g_appliedAtomic.store(false);
+        } catch (...) {}
     }
 
     // ---------------- UI 线程回调：应用原生槽位预留 ----------------
@@ -497,13 +634,15 @@ static bool g_cleanedBtnCapsOnce = false;
 
             FrameworkElement frame = *g_frame;
             FrameworkElement rep = *g_rep;
-            HWND hTray = FindWindowW(L"Shell_TrayWnd", nullptr);
+            HWND hTray = GetActiveTrayHwnd();
             RECT rcTray{};
             if (hTray) GetWindowRect(hTray, &rcTray);
             double scale = mp->scale;
 
             // 1. 首次保存原版基线 + 实测右侧系统区预留宽度（原版最后一个按钮右边缘 -> TaskbarFrame 右边缘）
-            if (!g_hasBaseline || !g_applied) {
+            //    只在首次绑定或切换目标任务栏（g_hasBaseline 被重置）时测量一次；
+            //    同一任务栏上的原地重建/反复开关绝不清除该基线，彻底杜绝在恢复动画未稳定时采到偏大的 g_trayReservePx。
+            if (!g_hasBaseline) {
                 g_savedRepMargin = rep.Margin();
                 g_savedRepMaxWidth = rep.MaxWidth();
                 g_savedRepHA = rep.HorizontalAlignment();
@@ -519,8 +658,9 @@ static bool g_cleanedBtnCapsOnce = false;
                 }
                 double frameRightPx = static_cast<double>(rcTray.left) + frame.ActualWidth() * scale;
                 double resPx = frameRightPx - origMaxRight;
-                if (resPx < 100.0 || resPx > frameRightPx * 0.75)
-                    resPx = 469.0 * scale; // 回退典型托盘+时钟宽度
+                // 合理范围护栏：右侧系统区（托盘/时钟等）占宽应在 [120 DIP, 620 DIP] 之间，超出即视为采样异常回退典型值
+                if (origMaxRight <= 0.0 || resPx < 120.0 * scale || resPx > 620.0 * scale)
+                    resPx = 469.0 * scale;
                 g_trayReservePx = resPx;
                 g_hasBaseline = true;
             }
@@ -584,6 +724,21 @@ static bool g_cleanedBtnCapsOnce = false;
                 } catch (...) {}
             }
             g_touchedBtns = touched;
+
+            // 6. 安全越界单向兜底：稳态下绝不改动任何属性（保证原生一次性恢复动画零蠕动），
+            //    但一旦发现按钮实际最右边缘越过 targetRightPx（例如系统重排延迟或外部因素把按钮推过了安全线），
+            //    立即单向收紧 Repeater 的 MaxWidth 把越界部分拉回，直到回到安全线左侧。只收紧、不来回放宽，绝不引起弹跳。
+            if (maxBtnRight > targetRightPx + 4.0) {
+                double overPx = maxBtnRight - targetRightPx;
+                double curMW2 = rep.MaxWidth();
+                if (!std::isfinite(curMW2) || curMW2 <= 0.0) curMW2 = repMaxWidthDip;
+                double newMW = curMW2 - (overPx / scale) - 2.0;
+                if (newMW < 240.0) newMW = 240.0;
+                if (newMW < curMW2 - 0.5) {
+                    try { rep.MaxWidth(newMW); } catch (...) {}
+                }
+            }
+
             g_applied = true;
             g_appliedAtomic.store(true);
             mp->maxBtnRightPx = static_cast<long>(std::llround(maxBtnRight));
@@ -623,7 +778,7 @@ static bool g_cleanedBtnCapsOnce = false;
             g_touchedBtns.clear();
             g_applied = false;
             g_appliedAtomic.store(false);
-            g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
+            g_cleanedBtnCapsOnce = false;
             g_btnCapDip = 180.0;
             g_lastBtnCount = -1;
             g_tryFullCapPending = true;
@@ -631,7 +786,7 @@ static bool g_cleanedBtnCapsOnce = false;
         } catch (...) {
             g_applied = false;
             g_appliedAtomic.store(false);
-            g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
+            g_cleanedBtnCapsOnce = false;
             mp->ok = true;
         }
     }
@@ -667,6 +822,36 @@ static bool g_cleanedBtnCapsOnce = false;
                 return;
             }
 
+            // 解析主程序指定的目标任务栏句柄（主屏或副屏）；校验必须是当前 explorer 的任务栏窗口
+            LONG lo = InterlockedCompareExchange(&sh->taskbarHwndLo, 0, 0);
+            LONG hi = InterlockedCompareExchange(&sh->taskbarHwndHi, 0, 0);
+            ULONG_PTR hVal = (static_cast<ULONG_PTR>(static_cast<unsigned long>(hi)) << 32) | static_cast<unsigned long>(lo);
+            HWND hTargetTray = reinterpret_cast<HWND>(hVal);
+            auto isExplorerTrayWnd = [](HWND h) -> bool {
+                if (!h || !IsWindow(h)) return false;
+                DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+                if (pid != GetCurrentProcessId()) return false;
+                wchar_t cls[128] = {};
+                GetClassNameW(h, cls, 128);
+                return (wcscmp(cls, L"Shell_TrayWnd") == 0 || wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0);
+            };
+            if (!isExplorerTrayWnd(hTargetTray)) hTargetTray = hTrayNow;
+
+            // 若 TM 显示位置从主屏切到了副屏（或反向切换），先把上一块任务栏还原干净，再切到新目标任务栏
+            static HWND s_constrainedTray = nullptr;
+            if (s_constrainedTray != nullptr && s_constrainedTray != hTargetTray) {
+                if (g_appliedAtomic.load()) {
+                    SlotParam rpOld;
+                    RunOnUiThread(s_constrainedTray, SlotRestoreProc, &rpOld, 4000);
+                }
+                if (g_hasFrameAtomic.load()) {
+                    RunOnUiThread(hTargetTray, ResetFrameStateProc, nullptr, 4000);
+                }
+                ctx->lastLocateFailTick = 0;
+            }
+            s_constrainedTray = hTargetTray;
+            g_activeTrayHwnd = hTargetTray;
+
             InterlockedExchange(&sh->explorerPid, static_cast<LONG>(GetCurrentProcessId()));
             InterlockedIncrement(&sh->dllHeartbeat);
 
@@ -692,8 +877,8 @@ static bool g_cleanedBtnCapsOnce = false;
             LONG reqWidth = InterlockedCompareExchange(&sh->reserveWidthPx, 0, 0);
             LONG tmLeftPx = InterlockedCompareExchange(&sh->tmLeftPx, 0, 0);
             RECT rcTray{};
-            GetWindowRect(hTrayNow, &rcTray);
-            bool posSane = (tmLeftPx > rcTray.left + 200 && tmLeftPx < rcTray.right - reqWidth + 20);
+            GetWindowRect(hTargetTray, &rcTray);
+            bool posSane = (tmLeftPx > rcTray.left + 100 && tmLeftPx < rcTray.right - reqWidth + 20);
             bool wantEnable = (enabled == 1 && tmAlive && reqWidth >= 40 && reqWidth < 3000 && posSane);
 
             if (wantEnable) {
@@ -713,9 +898,9 @@ static bool g_cleanedBtnCapsOnce = false;
 
                 SlotParam sp;
                 sp.tmLeftPx = static_cast<double>(tmLeftPx);
-                double scale = static_cast<double>(GetDpiForWindow(hTrayNow)) / 96.0;
+                double scale = static_cast<double>(GetDpiForWindow(hTargetTray)) / 96.0;
                 sp.scale = scale > 0.1 ? scale : 2.0;
-                bool ran = RunOnUiThread(hTrayNow, SlotApplyProc, &sp, 5000);
+                bool ran = RunOnUiThread(hTargetTray, SlotApplyProc, &sp, 5000);
                 if (ran && sp.ok) {
                     InterlockedExchange(&sh->slotLeftScreen, sp.maxBtnRightPx);
                     InterlockedExchange(&sh->slotTrayLeft, static_cast<LONG>(std::llround(sp.trayLeftScreenPx)));
@@ -730,7 +915,7 @@ static bool g_cleanedBtnCapsOnce = false;
             } else {
                 if (g_appliedAtomic.load()) {
                     SlotParam rp;
-                    RunOnUiThread(hTrayNow, SlotRestoreProc, &rp, 4000);
+                    RunOnUiThread(hTargetTray, SlotRestoreProc, &rp, 4000);
                 }
                 InterlockedExchange(&sh->dllStatus, 3);
             }

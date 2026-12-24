@@ -482,7 +482,8 @@ bool CTaskBarDlg::AdjustWindowPos(bool force_adjust)
     AdjustTaskbarWndPos(force_adjust);
 
     //如果窗口没有被成功嵌入到任务栏，窗口移动到了基于屏幕左上角的绝对位置，则修正窗口的位置
-    if (m_connot_insert_to_task_bar)
+    //（Win11 窗口自行按屏幕绝对坐标与实时父子关系自校准，不再由这里叠加补偿）
+    if (m_connot_insert_to_task_bar && !SelfManagedScreenPos())
     {
         CRect rc_parent;
         ::GetWindowRect(GetParentHwnd(), rc_parent);

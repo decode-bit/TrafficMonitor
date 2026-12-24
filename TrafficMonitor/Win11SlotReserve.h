@@ -19,6 +19,10 @@ public:
     // 主动关闭预留并等待模块还原（幂等，可多次调用）
     void Release();
 
+    // 原地重建窗口或关闭窗口时分离：不写 enabled=0、不中断模块预留；
+    // 若随后重建会立即重新 Sync（预留全程生效零弹跳），若确实不再使用则由模块心跳超时自动干净还原。
+    void Detach();
+
 private:
     bool EnsureSharedMem();
     bool CheckDllAliveAndMaybeInject(DWORD trayPid);
@@ -26,6 +30,7 @@ private:
     void* m_pView{ nullptr };
     HANDLE m_hMap{ nullptr };
     bool m_wasEnabled{ false };
+    bool m_hasValidSlot{ false };   //是否已向模块写入过合法的 TM 屏幕槽位坐标
     LONG m_lastDllHb{ -1 };
     ULONGLONG m_lastDllHbTick{ 0 };
     ULONGLONG m_lastHbWriteTick{ 0 };

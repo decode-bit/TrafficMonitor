@@ -86,6 +86,7 @@ protected:
     virtual void ResetTaskbarPos() = 0;
     virtual void CheckTaskbarOnTopOrBottom() = 0;		//检查任务栏是否在屏幕的顶部或底部，并将结果保存在m_taskbar_on_top_or_bottom中
     virtual HWND GetParentHwnd() = 0;
+    virtual bool SelfManagedScreenPos() const { return false; }	//派生类是否自行计算并校正屏幕绝对位置（Win11 任务栏窗口使用）
 
     virtual void DoDataExchange(CDataExchange* pDX);    // DDX/DDV 支持
 
