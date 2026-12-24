@@ -584,31 +584,6 @@ static bool g_cleanedBtnCapsOnce = false;
                 } catch (...) {}
             }
             g_touchedBtns = touched;
-            size_t nb = visBtns.size();
-
-            // 诊断日志（写 %TEMP%\tm_slot_pure.log，每次测量追加一行）
-            try {
-                wchar_t tmpPath[MAX_PATH]{};
-                GetTempPathW(MAX_PATH, tmpPath);
-                std::wstring logFile = std::wstring(tmpPath) + L"tm_slot_pure.log";
-                FILE* fp = nullptr;
-                if (_wfopen_s(&fp, logFile.c_str(), L"a, ccs=UTF-8") == 0 && fp) {
-                    std::wstring wbuf;
-                    wchar_t line[256];
-                    double repActW = rep.ActualWidth() * scale;
-                    swprintf_s(line, L"[%llu] repL=%.0f repW=%.0f repMaxDip=%.1f nb=%zu maxR=%.0f targetR=%.0f slack=%.0f | W=",
-                        (unsigned long long)GetTickCount64(), repLeftPx, repActW, repMaxWidthDip, nb, maxBtnRight, targetRightPx, targetRightPx - maxBtnRight);
-                    wbuf = line;
-                    for (auto& b : visBtns) {
-                        wchar_t bw[32];
-                        swprintf_s(bw, L"%.0f,", b.ActualWidth() * scale);
-                        wbuf += bw;
-                    }
-                    fwprintf(fp, L"%s\n", wbuf.c_str());
-                    fclose(fp);
-                }
-            } catch (...) {}
-
             g_applied = true;
             g_appliedAtomic.store(true);
             mp->maxBtnRightPx = static_cast<long>(std::llround(maxBtnRight));
