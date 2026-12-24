@@ -323,7 +323,9 @@ namespace {
     static HorizontalAlignment g_savedRepHA = HorizontalAlignment::Stretch;
 
     static double g_trayReservePx = 0.0;       // 实测的任务栏右侧系统区预留宽（像素，本机约 938px）
-    static double g_btnCapDip = 156.0;         // 应用按钮 MaxWidth 上限（DIP），黄金初值 156
+    static double g_btnCapDip = 180.0;         // 应用按钮 MaxWidth 上限（DIP），默认原版上限 180 DIP
+    static int g_lastBtnCount = -1;            // 上一次统计到的应用按钮个数，用于检测开关窗口
+    static bool g_tryFullCapPending = true;     // 开关窗口后是否已尝试一次性恢复原版上限
     static ULONGLONG g_settleUntilTick = 0;    // 修改参数后的布局稳定等待期，避免读到旧帧误判超调
     static std::vector<FrameworkElement> g_touchedBtns; // 本轮改过的按钮，供还原清除本地值
 
@@ -567,26 +569,58 @@ namespace {
 
             size_t nb = visBtns.size();
 
-            // 5. 死区闭环调整按钮上限 btnCapDip（只由本步骤自己维护 g_settleUntilTick，绝不被容器属性刷新阻塞）
-            // 核心规律：HA=Left 下，若按钮总期望宽 > 容器可用宽，布局器会把按钮压窄并铺满到目标右边界（slack ≈ 0）；
-            // 若按钮总期望宽 < 可用宽，按钮按 min(自然宽, btnCapDip) 排布并留出富余（slack > 0）。
-            // 因此：只有右边缘顶死/越过目标右边界（slack < 12px）才是真的空间不足，才下调上限；
-            // 只要右边缘离目标边界还有明显富余（slack > 90px），哪怕当前按钮偏窄（例如窗口数刚减少），也必须上调上限放宽按钮，
-            // 绝不使用“同宽占比”在富余时误减上限（否则会出现越窄越减的反向恶性循环）。
+            // 5. 一次性收敛闭环（拒绝 +3 DIP 蠕动式恢复，模拟 Windows 原生一次性恢复手感）
+            // 策略：
+            //   A. 检测到应用按钮个数增减（开关窗口）时，标记一次“优先尝试恢复原版上限 180 DIP”的机会；
+            //      只要右边缘有富余（slack > 20px），立刻一次性恢复到原版上限 180 DIP，让按钮按原生宽度一次展开。
+            //      若 180 DIP 能宽松装下（slack >= 6），直接死区锁定，100% 与原版宽度一致。
+            //   B. 若 180 DIP 装不下（或当前已顶死 slack < 6），用“顶在当前上限上的按钮数 kCap”做线性外推：
+            //      newCap = curCap + (slack - targetSlack) / (kCap * scale)，一步算到目标富余区（targetSlack = 16px），
+            //      因为短中标签自然宽远小于上限不会顶在 cap 上，kCap 精确等于长标题数，一次即可落到 [6, 45] 死区。
+            //   C. 容器 rep.MaxWidth 始终将排布右边界限制在 targetRightPx，因此尝试恢复 180 DIP 绝不会压到 TM（零重叠兜底）。
+            int capPx = static_cast<int>(std::lround(g_btnCapDip * scale));
+            int kCap = 0;
+            for (auto& b : visBtns) {
+                double wpx = b.ActualWidth() * scale;
+                if (wpx >= capPx - 5.0) kCap++;
+            }
+
+            if (static_cast<int>(nb) != g_lastBtnCount) {
+                g_lastBtnCount = static_cast<int>(nb);
+                g_tryFullCapPending = true;
+            }
+
             double slackPx = targetRightPx - maxBtnRight;
             ULONGLONG nowT = GetTickCount64();
             if (nowT >= g_settleUntilTick && nb > 0) {
-                if (slackPx < 12.0 || maxBtnRight > targetRightPx + 2.0) {
-                    double nextCap = g_btnCapDip - 3.0;
-                    if (nextCap < 96.0) nextCap = 96.0;
-                    if (nextCap != g_btnCapDip) {
-                        g_btnCapDip = nextCap;
-                        g_settleUntilTick = nowT + 450;
+                if (g_tryFullCapPending && slackPx > 20.0 && g_btnCapDip < 179.5) {
+                    // 一次性恢复原版上限（每次按钮数变化最多消费一次该标记，绝不反复弹回）
+                    g_btnCapDip = 180.0;
+                    g_tryFullCapPending = false;
+                    g_settleUntilTick = nowT + 550;
+                } else if (slackPx < 6.0 || maxBtnRight > targetRightPx + 1.0) {
+                    // 顶死压缩：一步精确降到可容纳上限，并预留 16px 富余确保落到死区
+                    g_tryFullCapPending = false;
+                    int kUse = (kCap > 0) ? kCap : static_cast<int>((nb + 1) / 2);
+                    if (kUse < 1) kUse = 1;
+                    double targetCap = g_btnCapDip + (slackPx - 16.0) / (kUse * scale);
+                    if (targetCap < 96.0) targetCap = 96.0;
+                    if (targetCap > 180.0) targetCap = 180.0;
+                    if (std::abs(targetCap - g_btnCapDip) >= 0.8) {
+                        g_btnCapDip = targetCap;
+                        g_settleUntilTick = nowT + 550;
                     }
-                } else if (slackPx > 90.0 && g_btnCapDip < 156.0) {
-                    g_btnCapDip = g_btnCapDip + 3.0;
-                    if (g_btnCapDip > 156.0) g_btnCapDip = 156.0;
-                    g_settleUntilTick = nowT + 450;
+                } else if (slackPx > 45.0 && g_btnCapDip < 179.5) {
+                    // 非开关窗口导致的大空档（例如系统重排后），按公式一次升到位，不留大空洞也不多次蠕动
+                    int kUse = (kCap > 0) ? kCap : static_cast<int>((nb + 1) / 2);
+                    if (kUse < 1) kUse = 1;
+                    double targetCap = g_btnCapDip + (slackPx - 20.0) / (kUse * scale);
+                    if (targetCap < 96.0) targetCap = 96.0;
+                    if (targetCap > 180.0) targetCap = 180.0;
+                    if (targetCap - g_btnCapDip >= 0.8) {
+                        g_btnCapDip = targetCap;
+                        g_settleUntilTick = nowT + 550;
+                    }
                 }
             }
 
@@ -639,7 +673,9 @@ namespace {
             g_applied = false;
             g_appliedAtomic.store(false);
             g_hasBaseline = false;
-            g_btnCapDip = 156.0;
+            g_btnCapDip = 180.0;
+            g_lastBtnCount = -1;
+            g_tryFullCapPending = true;
             mp->ok = true;
         } catch (...) {
             g_applied = false;
