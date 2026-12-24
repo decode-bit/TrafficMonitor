@@ -536,27 +536,10 @@ int CTaskbarAvoidHelper::Compute(int origin_left, int width, int bound_left, int
             return clampLeft((m_anchor_mode == 2) ? (m_anchor_pos - width) : m_anchor_pos);
         }
 
-        // 所有空闲段都放不下整个窗口时，选最宽空闲段居中，并限制 10 秒内不重复兜底调整
-        if (m_last_fallback_time == 0 || now - m_last_fallback_time > 10000)
-        {
-            m_last_fallback_time = now;
-            int best_w{ -1 };
-            std::pair<int, int> widest{ bound_left, bound_right };
-            for (const auto& g : ranges.gaps)
-            {
-                if (g.second - g.first > best_w)
-                {
-                    best_w = g.second - g.first;
-                    widest = g;
-                }
-            }
-            int pos = widest.first + (best_w - width) / 2;
-            pos = clampLeft(pos);
-            m_anchor_mode = 1;
-            m_anchor_pos = pos;
-            m_home_idle_since = 0;
-            return pos;
-        }
+        // 所有空闲段都放不下整个窗口（按钮排满）时：退回首选原位安静待命，
+        // 不乱跑到屏幕最左边缘压住开始按钮和其他一排按钮；一旦某处腾出完整空位会自动避让过去
+        m_anchor_mode = 0;
+        m_home_idle_since = 0;
         return clampLeft(origin_left);
     }
     else
@@ -592,27 +575,10 @@ int CTaskbarAvoidHelper::Compute(int origin_left, int width, int bound_left, int
             return clampLeft((m_anchor_mode == 2) ? (m_anchor_pos - width) : m_anchor_pos);
         }
 
-        if (m_last_fallback_time == 0 || now - m_last_fallback_time > 10000)
-        {
-            m_last_fallback_time = now;
-            int best_w{ -1 };
-            std::pair<int, int> widest{ bound_left, bound_right };
-            for (const auto& g : ranges.gaps)
-            {
-                if (g.second - g.first > best_w)
-                {
-                    best_w = g.second - g.first;
-                    widest = g;
-                }
-            }
-            int pos = widest.first + (best_w - width) / 2;
-            pos = clampLeft(pos);
-            m_anchor_mode = 1;
-            m_anchor_pos = pos;
-            m_home_idle_since = 0;
-            return pos;
-        }
-        return clampLeft(cur_left);
+        // 当前避让位置被新窗口侵占且整条任务栏已无完整空位：退回首选原位待命，等待空位释放
+        m_anchor_mode = 0;
+        m_home_idle_since = 0;
+        return clampLeft(origin_left);
     }
 #else
     (void)scope; (void)bound_left; (void)bound_right; (void)pad;
