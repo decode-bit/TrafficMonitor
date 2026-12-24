@@ -391,7 +391,6 @@ double g_expTrayW = 443.5;
 struct ExperimentState {
     double trayWidthDip = 443.5;
     double reservePx = 423.0;
-    double reservePx = 423.0;
     std::shared_ptr<FrameworkElement> targetFrame;
     Thickness oldMargin{};
     bool applied = false;
