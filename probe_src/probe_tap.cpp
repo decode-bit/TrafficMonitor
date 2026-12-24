@@ -31,7 +31,7 @@ static HMODULE g_moduleHandle = nullptr;
 
 static void AppendLog(const std::wstring& text) {
     AcquireSRWLockExclusive(&g_logLock);
-    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v8.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v9.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER size{};
         if (GetFileSizeEx(h, &size) && size.QuadPart == 0) {
@@ -387,7 +387,11 @@ static void DumpUpChain(FrameworkElement start, const FrameworkElement& refEl, d
 }
 
 std::shared_ptr<FrameworkElement> g_expFrame = nullptr;
+double g_expTrayW = 443.5;
 struct ExperimentState {
+    double trayWidthDip = 443.5;
+    double reservePx = 423.0;
+    double reservePx = 423.0;
     std::shared_ptr<FrameworkElement> targetFrame;
     Thickness oldMargin{};
     bool applied = false;
@@ -445,8 +449,8 @@ static void __stdcall ApplyReserveStep1(void* p) {
     Thickness om = (*st->targetFrame).Margin();
     st->oldMargin = om;
     // 托盘宽 DIP（443.5）+ 预留 211.5 DIP（423px / 2）= 655.0 DIP
-    double reserveDip = 423.0 / scale;
-    double trayDip = (2953.0 - trayRect.left) / scale; // 系统托盘左边缘相对任务栏左边的 DIP
+    double reserveDip = st->reservePx / scale;
+    double trayDip = st->trayWidthDip;
     double rightMargin = trayDip + reserveDip;
     Thickness nm{om.Left, om.Top, (float)rightMargin, om.Bottom};
     (*st->targetFrame).Margin(nm);
@@ -495,6 +499,7 @@ static void __stdcall DoWalk(void* p) {
                 auto ch = Media::VisualTreeHelper::GetChild(pGrid, c).try_as<FrameworkElement>();
                 if (ch && SafeClassName(ch) == L"Taskbar.TaskbarFrame" && ch.ActualWidth() > 1800 && ch.ActualHeight() > 40) {
                     g_expFrame = std::make_shared<FrameworkElement>(ch);
+                    g_expTrayW = tray.ActualWidth();
                     break;
                 }
             }
@@ -512,6 +517,8 @@ struct BgOrchParam {
 static void BgExperimentThread(BgOrchParam bp) {
     auto* st = new ExperimentState();
     st->targetFrame = g_expFrame;
+    st->trayWidthDip = g_expTrayW;
+    st->reservePx = 423.0;
 
     bool ok1 = RunFromWindowThread(bp.hTaskbar, ApplyReserveStep1, st, 10000);
     AppendLog(L"[v8] Apply on UI thread ok=" + std::to_wstring(ok1));
@@ -520,7 +527,7 @@ static void BgExperimentThread(BgOrchParam bp) {
     RunFromWindowThread(bp.hTaskbar, CheckReserveStep2, st, 10000);
     AppendLog(L"[v8] CHECKPOINT_ACTIVE_READY"); // 外部脚本看到此标记开始测量与截图（此刻 Margin 已生效4秒+）
 
-    Sleep(25000); // 后台睡 25 秒保持期（UI 线程完全自由）
+    Sleep(30000); // 后台睡 30 秒保持期（UI 线程完全自由）
 
     RunFromWindowThread(bp.hTaskbar, RestoreReserveStep3, st, 10000);
     Sleep(800);
@@ -702,7 +709,7 @@ STDAPI DllCanUnloadNow() {
 }
 
 static std::wstring FixedLogPath() {
-    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v8.txt";
+    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v9.txt";
 }
 static void WriteLogFixed(const std::wstring& s) {
     AcquireSRWLockExclusive(&g_logLock);
