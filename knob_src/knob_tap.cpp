@@ -25,11 +25,11 @@ using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
 
 static const CLSID CLSID_TMKnobTap =
-    {0x2c3d4e5f, 0x6a7b, 0x4890, {0x9b, 0xac, 0x1d, 0x2e, 0x3f, 0x4a, 0x5b, 0x6c}};
+    {0x3d4e5f60, 0x7b8c, 0x49a1, {0xac, 0xbd, 0x2e, 0x3f, 0x4a, 0x5b, 0x6c, 0x7d}};
 
-static const wchar_t* LOG_PATH = L"C:\\Users\\Public\\Documents\\tm_knob4_log.txt";
-static const wchar_t* CMD_PATH = L"C:\\Users\\Public\\Documents\\tm_knob4_cmd.txt";
-static const wchar_t* DONE_PATH = L"C:\\Users\\Public\\Documents\\tm_knob4_done.txt";
+static const wchar_t* LOG_PATH = L"C:\\Users\\Public\\Documents\\tm_knob5_log.txt";
+static const wchar_t* CMD_PATH = L"C:\\Users\\Public\\Documents\\tm_knob5_cmd.txt";
+static const wchar_t* DONE_PATH = L"C:\\Users\\Public\\Documents\\tm_knob5_done.txt";
 
 static SRWLOCK g_logLock = SRWLOCK_INIT;
 static HMODULE g_moduleHandle = nullptr;
@@ -157,10 +157,17 @@ static void ScreenPos(const FrameworkElement& el, int& sx, int& sy, int& sw) {
         RECT tr{};
         if (g_hTaskbar) GetWindowRect(g_hTaskbar, &tr);
         double scale = GetScale();
-        // 相对 Window/视觉根计算绝对坐标
+        double baseX = 0;
+        if (g_ctx && g_ctx->frame) {
+            auto ftr = (*g_ctx->frame).TransformToVisual(nullptr);
+            auto fp0 = ftr.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
+            baseX = tr.left - fp0.X * scale;
+        } else {
+            baseX = tr.left;
+        }
         auto tr1 = el.TransformToVisual(nullptr);
         auto p0 = tr1.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
-        sx = (int)(tr.left + p0.X * scale + 0.5);
+        sx = (int)(baseX + p0.X * scale + 0.5);
         sy = (int)(tr.top + p0.Y * scale + 0.5);
         sw = (int)(el.ActualWidth() * scale + 0.5);
     } catch (...) {}
@@ -297,7 +304,7 @@ static void SaveSnapshotOnce() {
         if (SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts2.put())))) {
             InstanceHandle rh = GetHandleOf(winrt::get_abi(f1));
             unsigned int pidx = 0;
-            if (rh && SUCCEEDED(vts2->GetPropertyIndex(rh, L"Layout", &pidx))) {
+            if (rh && SUCCEEDED(vts2->GetPropertyIndex(rh, L"Microsoft.UI.Xaml.Controls.ItemsRepeater.Layout", &pidx))) {
                 g_snap.layoutPropIndex = pidx;
                 g_snap.hasLayoutProp = true;
                 InstanceHandle vh = 0;
@@ -501,6 +508,8 @@ static void FullDump() {
     }
 }
 
+static bool SetPropOnHandleEx(InstanceHandle h, const std::wstring& clsHint, const std::wstring& propName, const std::wstring& typeName, const std::wstring& valStr, bool verbose);
+
 static void RestoreAll() {
     if (!g_snap.saved) { AppendLog(L"RESTORE: 未保存基线"); return; }
     auto f0 = GetTarget(0), f1 = GetTarget(1), f2 = GetTarget(2), f3 = GetTarget(3), f4 = GetTarget(4);
@@ -518,6 +527,20 @@ static void RestoreAll() {
                 g_diag->GetHandleFromIInspectable((IInspectable*)g_snap.origLayout.get(), &vh);
                 HRESULT hrs = vts->SetProperty(rh, vh, static_cast<unsigned int>(g_snap.layoutPropIndex));
                 AppendLog(L"RESTORE Layout SetProperty hr=" + FormatHex(hrs));
+            }
+        }
+        if (f1) {
+            SetPropOnHandleEx(GetHandleOf(winrt::get_abi(f1)), L"Microsoft.UI.Xaml.Controls.ItemsRepeater", L"MaxWidth", L"clear", L"", false);
+        }
+        auto fMain = GetTarget(0);
+        if (fMain) {
+            std::vector<FrameworkElement> btns;
+            CollectButtons(fMain, btns, 0);
+            for (auto& b : btns) {
+                if (SafeClassName(b) == L"Taskbar.TaskListButton") {
+                    SetPropOnHandleEx(GetHandleOf(winrt::get_abi(b)), L"Taskbar.TaskListButton", L"MaxWidth", L"clear", L"", false);
+                    SetPropOnHandleEx(GetHandleOf(winrt::get_abi(b)), L"Taskbar.TaskListButton", L"Width", L"clear", L"", false);
+                }
             }
         }
     } catch (...) { AppendLog(L"RESTORE 异常"); }
@@ -650,33 +673,41 @@ static std::wstring ReplaceUnder(const std::wstring& s) {
     return r;
 }
 
-static bool SetPropOnHandle(InstanceHandle h, const std::wstring& clsHint, const std::wstring& propName, const std::wstring& typeName, const std::wstring& valStr) {
+static bool SetPropOnHandleEx(InstanceHandle h, const std::wstring& clsHint, const std::wstring& propName, const std::wstring& typeName, const std::wstring& valStr, bool verbose) {
     if (!h) return false;
     com_ptr<IVisualTreeService> vts;
     if (FAILED(g_diag->QueryInterface(IID_PPV_ARGS(vts.put())))) return false;
-    auto idxs = FindPropIndices(h, propName, clsHint);
-    AppendLog(L"SetProp(" + propName + L"=" + valStr + L") 候选索引数=" + std::to_wstring(idxs.size()));
+
+    std::vector<unsigned int> idxs;
+    com_ptr<IVisualTreeService2> vts2;
+    if (SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts2.put())))) {
+        unsigned int idx = 0;
+        if (SUCCEEDED(vts2->GetPropertyIndex(h, (clsHint + L"." + propName).c_str(), &idx)) && idx != 0) idxs.push_back(idx);
+    }
+    if (idxs.empty() && verbose) idxs = FindPropIndices(h, propName, clsHint);
 
     InstanceHandle valHandle = 0;
     bool isClear = (typeName == L"clear");
     if (!isClear) {
         BSTR bt = SysAllocString(typeName.c_str());
-        BSTR bv = SysAllocString(valStr.c_str());
+        BSTR bv = (valStr == L"~") ? nullptr : SysAllocString(valStr.c_str());
         HRESULT hrc = vts->CreateInstance(bt, bv, &valHandle);
-        SysFreeString(bt); SysFreeString(bv);
-        AppendLog(L"  CreateInstance(" + typeName + L", " + valStr + L") hr=" + FormatHex(hrc) + L" handle=" + std::to_wstring((unsigned long long)valHandle));
+        SysFreeString(bt); if (bv) SysFreeString(bv);
+        if (verbose) AppendLog(L"  CreateInstance(" + typeName + L") hr=" + FormatHex(hrc));
         if (FAILED(hrc) || !valHandle) return false;
     }
 
     bool anyOk = false;
     for (auto idx : idxs) {
-        HRESULT hrs = E_FAIL;
-        if (isClear) hrs = vts->ClearProperty(h, idx);
-        else hrs = vts->SetProperty(h, valHandle, idx);
-        AppendLog(L"  idx=" + std::to_wstring(idx) + L" -> " + (isClear ? L"ClearProperty" : L"SetProperty") + L" hr=" + FormatHex(hrs));
+        HRESULT hrs = isClear ? vts->ClearProperty(h, idx) : vts->SetProperty(h, valHandle, idx);
+        if (verbose) AppendLog(L"  prop=" + propName + L" idx=" + std::to_wstring(idx) + L" hr=" + FormatHex(hrs));
         if (SUCCEEDED(hrs)) anyOk = true;
     }
     return anyOk;
+}
+
+static bool SetPropOnHandle(InstanceHandle h, const std::wstring& clsHint, const std::wstring& propName, const std::wstring& typeName, const std::wstring& valStr) {
+    return SetPropOnHandleEx(h, clsHint, propName, typeName, valStr, true);
 }
 
 static InstanceHandle GetRepeaterLayoutHandle() {
@@ -761,14 +792,15 @@ static void BatchButtonProp(const std::wstring& propName, const std::wstring& ty
     if (!f0) { AppendLog(L"BatchButtonProp 无主 Frame"); return; }
     std::vector<FrameworkElement> btns;
     CollectButtons(f0, btns, 0);
-    int okCount = 0;
+    int okCount = 0, tried = 0;
     for (size_t i = 0; i < btns.size(); ++i) {
         std::wstring cn = SafeClassName(btns[i]);
         if (cn != L"Taskbar.TaskListButton") continue; // 只改应用按钮，不动开始按钮
         InstanceHandle bh = GetHandleOf(winrt::get_abi(btns[i]));
-        if (SetPropOnHandle(bh, cn, propName, typeName, valStr)) okCount++;
+        if (SetPropOnHandleEx(bh, cn, propName, typeName, valStr, tried == 0)) okCount++;
+        tried++;
     }
-    AppendLog(L"BatchButtonProp 完成，成功应用按钮数=" + std::to_wstring(okCount));
+    AppendLog(L"BatchButtonProp 完成，目标=" + std::to_wstring(tried) + L" 成功=" + std::to_wstring(okCount));
 }
 
 static void __stdcall OnUiCommand(void* p) {
