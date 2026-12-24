@@ -130,11 +130,7 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
     }
 
     // ================= 开启智能避让：绝不遮挡任务栏图标和其他窗口 =================
-    POINT ptOrg{ m_rcTaskbar.left, m_rcTaskbar.top };
-    HWND hParent = ::GetParent(m_hWnd);
-    if (hParent != nullptr)
-        ::ClientToScreen(hParent, &ptOrg);
-
+    // 坐标约定与原版一致：MoveWindow(m_rect) 中的 left 直接采用屏幕绝对水平坐标（主屏任务栏左边缘为 0）
     int bound_screen_left = m_rcTaskbar.left + DPI(2);
     int bound_screen_right = (rcNotifyScr.Width() > 0) ? (rcNotifyScr.left + DPI(2)) : (m_rcTaskbar.right - DPI(theApp.m_taskbar_data.taskbar_right_space_win11));
     if (bound_screen_right <= bound_screen_left + DPI(20))
@@ -217,7 +213,7 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
         }
 
         int origin_client_left = CalcOriginClientLeft(m_window_width, rcNotifyScr);
-        int origin_screen_left = origin_client_left + ptOrg.x;
+        int origin_screen_left = m_rcTaskbar.left + origin_client_left;
 
         bool hasPlace{ false };
         int target_screen_left = m_avoid_helper.Compute(origin_screen_left, m_window_width,
@@ -237,31 +233,14 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
             }
 
             applyVerticalClientPos();
-            m_rect.MoveToX(target_screen_left - ptOrg.x);
+            m_rect.MoveToX(target_screen_left - m_rcTaskbar.left);
             m_rect.right = m_rect.left + m_window_width;
 
             if (force_adjust || justRestored || origin_pos_updated || !m_has_last_moved_rect
                 || m_last_moved_rect.left != m_rect.left || m_last_moved_rect.Width() != m_rect.Width()
                 || m_last_moved_rect.top != m_rect.top || m_last_moved_rect.Height() != m_rect.Height())
             {
-                HWND hp = ::GetParent(m_hWnd);
-                wchar_t hpCls[64]{};
-                ::GetClassNameW(hp, hpCls, 64);
-                POINT pt00{ 0, 0 };
-                ::ClientToScreen(hp, &pt00);
-                CRect rcBefore{};
-                ::GetWindowRect(m_hWnd, &rcBefore);
-                CRect rectToMove = m_rect;
                 MoveWindow(m_rect);
-                CRect rcAfter{};
-                ::GetWindowRect(m_hWnd, &rcAfter);
-                UiDiagLog(L"MoveWindow exec: hParent=" + std::to_wstring(reinterpret_cast<UINT_PTR>(hp))
-                    + L" hpCls=" + hpCls + L" parentClientOrgScrX=" + std::to_wstring(pt00.x)
-                    + L" m_hTaskbarL=" + std::to_wstring(m_rcTaskbar.left) + L" ptOrg.x=" + std::to_wstring(ptOrg.x)
-                    + L" tgtScrL=" + std::to_wstring(target_screen_left) + L" style=0x" + std::to_wstring(::GetWindowLong(m_hWnd, GWL_STYLE))
-                    + L" cannotInsert=" + std::to_wstring(m_connot_insert_to_task_bar ? 1 : 0)
-                    + L" beforeScrL=" + std::to_wstring(rcBefore.left) + L" passClientL=" + std::to_wstring(rectToMove.left)
-                    + L" afterScrL=" + std::to_wstring(rcAfter.left));
                 m_last_moved_rect = m_rect;
                 m_has_last_moved_rect = true;
             }
