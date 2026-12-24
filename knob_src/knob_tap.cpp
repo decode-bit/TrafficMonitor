@@ -25,11 +25,11 @@ using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
 
 static const CLSID CLSID_TMKnobTap =
-    {0x1b2c3d4e, 0x5f6a, 0x4789, {0x8a, 0x9b, 0x0c, 0x1d, 0x2e, 0x3f, 0x4a, 0x5b}};
+    {0x2c3d4e5f, 0x6a7b, 0x4890, {0x9b, 0xac, 0x1d, 0x2e, 0x3f, 0x4a, 0x5b, 0x6c}};
 
-static const wchar_t* LOG_PATH = L"C:\\Users\\Public\\Documents\\tm_knob_log.txt";
-static const wchar_t* CMD_PATH = L"C:\\Users\\Public\\Documents\\tm_knob_cmd.txt";
-static const wchar_t* DONE_PATH = L"C:\\Users\\Public\\Documents\\tm_knob_done.txt";
+static const wchar_t* LOG_PATH = L"C:\\Users\\Public\\Documents\\tm_knob4_log.txt";
+static const wchar_t* CMD_PATH = L"C:\\Users\\Public\\Documents\\tm_knob4_cmd.txt";
+static const wchar_t* DONE_PATH = L"C:\\Users\\Public\\Documents\\tm_knob4_done.txt";
 
 static SRWLOCK g_logLock = SRWLOCK_INIT;
 static HMODULE g_moduleHandle = nullptr;
@@ -592,11 +592,184 @@ static void ApplyLayoutStack(const std::wstring& typeName, const std::wstring& o
 
 struct CmdParam {
     long long seq;
-    int op; // 0 DUMP, 1 RESTORE, 2 MARGIN, 3 MAXW, 4 HALIGN, 5 LAYOUT, 6 MEASURE, 7 DUMP_PROPS_ONLY, 8 LOCATE_REDO
+    int op;
     int kind;
     double a, b, c, d;
-    std::wstring s1, s2;
+    std::wstring s1, s2, s3;
 };
+
+static void __stdcall OnUiCommand(void* p);
+
+static std::vector<unsigned int> FindPropIndices(InstanceHandle h, const std::wstring& propName, const std::wstring& clsNameHint) {
+    std::vector<unsigned int> idxList;
+    com_ptr<IVisualTreeService> vts;
+    com_ptr<IVisualTreeService2> vts2;
+    if (FAILED(g_diag->QueryInterface(IID_PPV_ARGS(vts.put()))) || FAILED(g_diag->QueryInterface(IID_PPV_ARGS(vts2.put())))) return idxList;
+
+    // 1. 尝试不同全名格式的 GetPropertyIndex
+    std::vector<std::wstring> candidates = {
+        clsNameHint + L"." + propName,
+        propName,
+        L"Windows.UI.Xaml.FrameworkElement." + propName,
+        L"Windows.UI.Xaml.Controls.Control." + propName,
+        L"Windows.UI.Xaml.DependencyObject." + propName,
+        L"Microsoft.UI.Xaml.Controls.ItemsRepeater." + propName
+    };
+    for (auto& cn : candidates) {
+        unsigned int idx = 0;
+        HRESULT hr = vts2->GetPropertyIndex(h, cn.c_str(), &idx);
+        AppendLog(L"  GetPropertyIndex(\"" + cn + L"\") hr=" + FormatHex(hr) + L" idx=" + std::to_wstring(idx));
+        if (SUCCEEDED(hr) && idx != 0) {
+            idxList.push_back(idx);
+        }
+    }
+
+    // 2. 从属性链里找同名属性的 Index（去重）
+    unsigned int srcCount = 0, propCount = 0;
+    PropertyChainSource* srcs = nullptr;
+    PropertyChainValue* vals = nullptr;
+    if (SUCCEEDED(vts->GetPropertyValuesChain(h, &srcCount, &srcs, &propCount, &vals)) && vals) {
+        for (unsigned int i = 0; i < propCount; ++i) {
+            std::wstring pn = vals[i].PropertyName ? vals[i].PropertyName : L"";
+            if (pn == propName) {
+                AppendLog(L"  [属性链匹配] " + pn + L" Index=" + std::to_wstring(vals[i].Index) + L" ChainIdx=" + std::to_wstring(vals[i].PropertyChainIndex) + L" Val=" + (vals[i].Value ? vals[i].Value : L"") + L" Ovr=" + std::to_wstring(vals[i].Overridden));
+                bool exists = false;
+                for (auto v : idxList) if (v == vals[i].Index) exists = true;
+                if (!exists && vals[i].Index != 0) idxList.push_back(vals[i].Index);
+            }
+        }
+        CoTaskMemFree(vals);
+    }
+    if (srcs) CoTaskMemFree(srcs);
+    return idxList;
+}
+
+static std::wstring ReplaceUnder(const std::wstring& s) {
+    std::wstring r = s;
+    for (auto& c : r) if (c == L'_') c = L' ';
+    return r;
+}
+
+static bool SetPropOnHandle(InstanceHandle h, const std::wstring& clsHint, const std::wstring& propName, const std::wstring& typeName, const std::wstring& valStr) {
+    if (!h) return false;
+    com_ptr<IVisualTreeService> vts;
+    if (FAILED(g_diag->QueryInterface(IID_PPV_ARGS(vts.put())))) return false;
+    auto idxs = FindPropIndices(h, propName, clsHint);
+    AppendLog(L"SetProp(" + propName + L"=" + valStr + L") 候选索引数=" + std::to_wstring(idxs.size()));
+
+    InstanceHandle valHandle = 0;
+    bool isClear = (typeName == L"clear");
+    if (!isClear) {
+        BSTR bt = SysAllocString(typeName.c_str());
+        BSTR bv = SysAllocString(valStr.c_str());
+        HRESULT hrc = vts->CreateInstance(bt, bv, &valHandle);
+        SysFreeString(bt); SysFreeString(bv);
+        AppendLog(L"  CreateInstance(" + typeName + L", " + valStr + L") hr=" + FormatHex(hrc) + L" handle=" + std::to_wstring((unsigned long long)valHandle));
+        if (FAILED(hrc) || !valHandle) return false;
+    }
+
+    bool anyOk = false;
+    for (auto idx : idxs) {
+        HRESULT hrs = E_FAIL;
+        if (isClear) hrs = vts->ClearProperty(h, idx);
+        else hrs = vts->SetProperty(h, valHandle, idx);
+        AppendLog(L"  idx=" + std::to_wstring(idx) + L" -> " + (isClear ? L"ClearProperty" : L"SetProperty") + L" hr=" + FormatHex(hrs));
+        if (SUCCEEDED(hrs)) anyOk = true;
+    }
+    return anyOk;
+}
+
+static InstanceHandle GetRepeaterLayoutHandle() {
+    auto f1 = GetTarget(1);
+    if (!f1) return 0;
+    com_ptr<IVisualTreeService2> vts2;
+    if (FAILED(g_diag->QueryInterface(IID_PPV_ARGS(vts2.put())))) return 0;
+    InstanceHandle rh = GetHandleOf(winrt::get_abi(f1));
+    unsigned int pidx = 0;
+    // 先尝试 GetPropertyIndex 读 handle（注意只有 GetProperty 才返回 InstanceHandle）
+    std::vector<std::wstring> cands = {L"Microsoft.UI.Xaml.Controls.ItemsRepeater.Layout", L"Layout"};
+    for (auto& cn : cands) {
+        if (SUCCEEDED(vts2->GetPropertyIndex(rh, cn.c_str(), &pidx))) {
+            InstanceHandle vh = 0;
+            if (SUCCEEDED(vts2->GetProperty(rh, pidx, &vh)) && vh) return vh;
+        }
+    }
+    // fallback：用属性链找 Layout 的 Index 再 GetProperty 试
+    com_ptr<IVisualTreeService> vts;
+    if (SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts.put())))) {
+        unsigned int srcCount = 0, propCount = 0;
+        PropertyChainSource* srcs = nullptr;
+        PropertyChainValue* vals = nullptr;
+        if (SUCCEEDED(vts->GetPropertyValuesChain(rh, &srcCount, &srcs, &propCount, &vals)) && vals) {
+            for (unsigned int i = 0; i < propCount; ++i) {
+                std::wstring pn = vals[i].PropertyName ? vals[i].PropertyName : L"";
+                if (pn == L"Layout") {
+                    InstanceHandle vh = 0;
+                    if (SUCCEEDED(vts2->GetProperty(rh, vals[i].Index, &vh)) && vh) {
+                        CoTaskMemFree(vals); if (srcs) CoTaskMemFree(srcs);
+                        return vh;
+                    }
+                }
+            }
+            CoTaskMemFree(vals);
+        }
+        if (srcs) CoTaskMemFree(srcs);
+    }
+    return 0;
+}
+
+static void InspectLayoutObject() {
+    InstanceHandle lh = GetRepeaterLayoutHandle();
+    AppendLog(L"InspectLayoutObject: layoutHandle=" + std::to_wstring((unsigned long long)lh));
+    if (!lh || !g_diag) return;
+    ::IInspectable* raw = nullptr;
+    if (SUCCEEDED(g_diag->GetIInspectableFromHandle(lh, &raw)) && raw) {
+        com_ptr<::IInspectable> ins; ins.attach(raw);
+        HSTRING hstr = nullptr;
+        if (SUCCEEDED(ins->GetRuntimeClassName(&hstr)) && hstr) {
+            UINT32 len = 0;
+            const wchar_t* buf = WindowsGetStringRawBuffer(hstr, &len);
+            std::wstring cls(buf ? buf : L"", len);
+            WindowsDeleteString(hstr);
+            AppendLog(L"Layout 类全名 = " + cls);
+        }
+    }
+    // 打印 Layout 的非系统前缀属性（含 Index）
+    com_ptr<IVisualTreeService> vts;
+    if (SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts.put())))) {
+        unsigned int srcCount = 0, propCount = 0;
+        PropertyChainSource* srcs = nullptr;
+        PropertyChainValue* vals = nullptr;
+        if (SUCCEEDED(vts->GetPropertyValuesChain(lh, &srcCount, &srcs, &propCount, &vals)) && vals) {
+            int cnt = 0;
+            for (unsigned int i = 0; i < propCount && cnt < 60; ++i) {
+                std::wstring pn = vals[i].PropertyName ? vals[i].PropertyName : L"?";
+                if (pn.rfind(L"Automation", 0) == 0 || pn.rfind(L"Typography", 0) == 0 || pn.rfind(L"ToolTip", 0) == 0 || pn.rfind(L"Focus", 0) == 0 || pn.rfind(L"Keyboard", 0) == 0 || pn.rfind(L"Access", 0) == 0) continue;
+                std::wstring val = vals[i].Value ? vals[i].Value : L"<null>";
+                std::wstring vt = vals[i].ValueType ? vals[i].ValueType : L"";
+                AppendLog(L"  [L] " + pn + L" = " + val + L" (" + vt + L") idx=" + std::to_wstring(vals[i].Index) + L" ovr=" + std::to_wstring(vals[i].Overridden));
+                cnt++;
+            }
+            CoTaskMemFree(vals);
+        }
+        if (srcs) CoTaskMemFree(srcs);
+    }
+}
+
+static void BatchButtonProp(const std::wstring& propName, const std::wstring& typeName, const std::wstring& valStr) {
+    auto f0 = GetTarget(0);
+    if (!f0) { AppendLog(L"BatchButtonProp 无主 Frame"); return; }
+    std::vector<FrameworkElement> btns;
+    CollectButtons(f0, btns, 0);
+    int okCount = 0;
+    for (size_t i = 0; i < btns.size(); ++i) {
+        std::wstring cn = SafeClassName(btns[i]);
+        if (cn != L"Taskbar.TaskListButton") continue; // 只改应用按钮，不动开始按钮
+        InstanceHandle bh = GetHandleOf(winrt::get_abi(btns[i]));
+        if (SetPropOnHandle(bh, cn, propName, typeName, valStr)) okCount++;
+    }
+    AppendLog(L"BatchButtonProp 完成，成功应用按钮数=" + std::to_wstring(okCount));
+}
 
 static void __stdcall OnUiCommand(void* p) {
     auto* cp = static_cast<CmdParam*>(p);
@@ -610,15 +783,30 @@ static void __stdcall OnUiCommand(void* p) {
             case 4: ApplyHAlignCmd(cp->kind, (int)cp->a); break;
             case 5: ApplyLayoutStack(cp->s1, cp->s2); break;
             case 6: break; // 仅 MEASURE
-            case 7: {
-                auto f1 = GetTarget(1);
-                if (f1) {
-                    InstanceHandle rh = GetHandleOf(winrt::get_abi(f1));
-                    DumpPropertyChain(rh, L"Repeater 全部属性", L"__ALL__");
+            case 40: {
+                // 容器对象设置属性；kind=5 表示 Repeater 的 Layout 对象
+                if (cp->kind == 5) {
+                    InstanceHandle lh = GetRepeaterLayoutHandle();
+                    std::wstring clsHint = L"Microsoft.UI.Xaml.Controls.UniformGridLayout";
+                    SetPropOnHandle(lh, clsHint, cp->s1, cp->s2, ReplaceUnder(cp->s3));
+                } else {
+                    auto el = GetTarget(cp->kind);
+                    if (el) {
+                        SetPropOnHandle(GetHandleOf(winrt::get_abi(el)), SafeClassName(el), cp->s1, cp->s2, ReplaceUnder(cp->s3));
+                    } else {
+                        AppendLog(L"op40 目标为空 kind=" + std::to_wstring(cp->kind));
+                    }
                 }
                 break;
             }
-            case 8: break;
+            case 41: {
+                BatchButtonProp(cp->s1, cp->s2, ReplaceUnder(cp->s3));
+                break;
+            }
+            case 42: {
+                InspectLayoutObject();
+                break;
+            }
         }
         MeasureNow(L"seq=" + std::to_wstring(cp->seq));
     } catch (...) {
@@ -729,8 +917,8 @@ static DWORD WINAPI KnobWorkerMain(LPVOID param) {
     g_hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (g_hTaskbar) RunFromWindowThread(g_hTaskbar, DoLocateThunk, nullptr, 10000);
 
-    // 首次自动保存基线 + 做一次初始 DUMP
-    CmdParam initCp{1, 0, 0, 0, 0, 0, 0, L"", L""};
+    // 首次自动保存基线 + 做一次初始 MEASURE
+    CmdParam initCp{1, 6, 0, 0, 0, 0, 0, L"", L"", L""};
     if (g_hTaskbar) RunFromWindowThread(g_hTaskbar, OnUiCommand, &initCp, 20000);
     WriteDone(1);
 
@@ -761,9 +949,16 @@ static DWORD WINAPI KnobWorkerMain(LPVOID param) {
         cp->d = tokens.size() > 6 ? _wtof(tokens[6].c_str()) : 0;
         cp->s1 = tokens.size() > 3 ? tokens[3] : L"";
         cp->s2 = tokens.size() > 4 ? tokens[4] : L"";
-        if (op == 5) {
-            cp->s1 = tokens.size() > 2 ? tokens[2] : L"Microsoft.UI.Xaml.Controls.StackLayout";
-            cp->s2 = tokens.size() > 3 ? tokens[3] : L"Horizontal";
+        cp->s3 = tokens.size() > 5 ? tokens[5] : L"";
+        if (op == 40) {
+            cp->kind = tokens.size() > 2 ? _wtoi(tokens[2].c_str()) : 1;
+            cp->s1 = tokens.size() > 3 ? tokens[3] : L"";
+            cp->s2 = tokens.size() > 4 ? tokens[4] : L"";
+            cp->s3 = tokens.size() > 5 ? tokens[5] : L"";
+        } else if (op == 41) {
+            cp->s1 = tokens.size() > 2 ? tokens[2] : L"";
+            cp->s2 = tokens.size() > 3 ? tokens[3] : L"";
+            cp->s3 = tokens.size() > 4 ? tokens[4] : L"";
         }
 
         AppendLog(L"---- 收到命令 seq=" + std::to_wstring(seq) + L" content=" + content);
