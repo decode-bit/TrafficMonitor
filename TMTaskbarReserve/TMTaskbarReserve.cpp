@@ -243,6 +243,7 @@ namespace {
     }
 
     // ---------------- XAML 状态（只在 UI 线程回调内读写） ----------------
+    static com_ptr<IXamlDiagnostics> g_diag = nullptr;          // 全局常驻引用（TapObject 在 SetSite 时写入）
     static std::shared_ptr<FrameworkElement> g_frame = nullptr;
     static bool g_applied = false;
     static Thickness g_savedMargin{};
