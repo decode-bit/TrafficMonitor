@@ -1306,7 +1306,25 @@ void CTrafficMonitorApp::CheckWindows11Taskbar()
     if (m_win_version.IsWindows11OrLater())
     {
         HWND hTaskbar = ::FindWindow(L"Shell_TrayWnd", NULL);
-        m_is_windows11_taskbar = (::FindWindowExW(hTaskbar, 0, L"Windows.UI.Composition.DesktopWindowContentBridge", NULL) != NULL);
+        HWND hBridge = ::FindWindowExW(hTaskbar, 0, L"Windows.UI.Composition.DesktopWindowContentBridge", NULL);
+        // 修复：部分新版 Windows 11 构建中，DesktopWindowContentBridge 的窗口类注册在私有 atom 表中，
+        // 导致 FindWindowExW 按字符串类名匹配始终返回 NULL（即使窗口真实存在），从而把 Win11 误判为经典任务栏，
+        // 错误走 CClassicalTaskbarDlg 分支引发重叠与坐标错乱。
+        // 这里在 FindWindowExW 失败时回退为遍历 Shell_TrayWnd 直接子窗口并用 GetClassNameW 精确比对类名。
+        if (!hBridge && hTaskbar)
+        {
+            for (HWND hChild = ::GetWindow(hTaskbar, GW_CHILD); hChild != NULL; hChild = ::GetWindow(hChild, GW_HWNDNEXT))
+            {
+                wchar_t clsName[128] = {};
+                if (::GetClassNameW(hChild, clsName, static_cast<int>(_countof(clsName))) > 0 &&
+                    wcscmp(clsName, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0)
+                {
+                    hBridge = hChild;
+                    break;
+                }
+            }
+        }
+        m_is_windows11_taskbar = (hBridge != NULL);
     }
     else
     {
