@@ -115,8 +115,8 @@ namespace
         if (r.right <= ctx.rc_taskbar.left)
             return;
 
-        int left_rel = (std::max)(r.left, ctx.rc_taskbar.left) - ctx.rc_taskbar.left;
-        int right_rel = ((std::min)(r.right, ctx.notify_left_screen - ctx.margin_x) - ctx.rc_taskbar.left);
+        int left_rel = (std::max)(static_cast<int>(r.left), static_cast<int>(ctx.rc_taskbar.left)) - static_cast<int>(ctx.rc_taskbar.left);
+        int right_rel = (std::min)(static_cast<int>(r.right), ctx.notify_left_screen - ctx.margin_x) - static_cast<int>(ctx.rc_taskbar.left);
         if (ctx.p_out != nullptr)
             PushInterval(*ctx.p_out, left_rel, right_rel);
     }
@@ -152,7 +152,7 @@ namespace
         VARIANT condVal;
         ::VariantInit(&condVal);
         condVal.vt = VT_I4;
-        condVal.lVal = static_cast<LONG>(UIA_ControlTypeId_Button);
+        condVal.lVal = 50000L; // UIA_ButtonControlTypeId (ControlType=Button)
         HRESULT hr_cond = pAuto->CreatePropertyCondition(UIA_ControlTypePropertyId, condVal, &pCond);
         ::VariantClear(&condVal);
         if (FAILED(hr_cond) || pCond == nullptr)
@@ -176,14 +176,14 @@ namespace
             if (FAILED(pEl->get_CurrentIsOffscreen(&is_offscreen)) || is_offscreen)
                 continue;
 
-            // 原生 UIA 的 UiaRect 字段为 left/top/width/height（屏幕物理像素）
-            UiaRect r{};
+            // 原生 IUIAutomationElement::get_CurrentBoundingRectangle 返回屏幕物理像素 RECT
+            RECT r{};
             if (FAILED(pEl->get_CurrentBoundingRectangle(&r)))
                 continue;
-            if (r.width <= 4 || r.height <= 4)
+            if ((r.right - r.left) <= 4 || (r.bottom - r.top) <= 4)
                 continue;
 
-            double cy = r.top + r.height / 2.0;
+            double cy = (r.top + r.bottom) / 2.0;
             if (cy <= rc_taskbar.top || cy >= rc_taskbar.bottom)
                 continue;
             if (r.left >= notify_left_screen - margin_x)
@@ -202,9 +202,9 @@ namespace
             if (cls == L"#32770") // 对话框窗口类（排除自身或其他浮窗）
                 continue;
 
-            int taskbar_w = rc_taskbar.right - rc_taskbar.left;
+            int taskbar_w = static_cast<int>(rc_taskbar.right - rc_taskbar.left);
             int left_rel = static_cast<int>(r.left - rc_taskbar.left);
-            int right_rel = static_cast<int>(r.left + r.width - rc_taskbar.left);
+            int right_rel = static_cast<int>(r.right - rc_taskbar.left);
             if (left_rel < 0) left_rel = 0;
             if (right_rel > taskbar_w) right_rel = taskbar_w;
             PushInterval(out, left_rel, right_rel);
