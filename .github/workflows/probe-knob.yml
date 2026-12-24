@@ -1,0 +1,32 @@
+name: Build Knob Probe
+on:
+  push:
+    branches:
+      - probe/knob
+  workflow_dispatch:
+
+jobs:
+  build-knob:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile knob probe
+        shell: cmd
+        run: |
+          cd knob_src
+          cl /nologo /EHsc /O2 /std:c++20 /utf-8 /LD knob_tap.cpp knob_exports.def /Fe:TMKnobProbe.dll /Fo:knob_tap.obj /link ole32.lib oleaut32.lib runtimeobject.lib user32.lib advapi32.lib
+      - name: Check DLL exports via Python
+        shell: powershell
+        run: |
+          python -c "import pefile, sys; pe = pefile.PE('knob_src/TMKnobProbe.dll'); ex = [e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name]; print('EXPORTS:', ex); sys.exit(0 if 'DllGetClassObject' in ex and 'DllCanUnloadNow' in ex else 1)" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            python -m pip install pefile --quiet
+            python -c "import pefile, sys; pe = pefile.PE('knob_src/TMKnobProbe.dll'); ex = [e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name]; print('EXPORTS:', ex); sys.exit(0 if 'DllGetClassObject' in ex and 'DllCanUnloadNow' in ex else 1)"
+          }
+      - name: Upload knob binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: TMKnob-Binary
+          path: |
+            knob_src/TMKnobProbe.dll

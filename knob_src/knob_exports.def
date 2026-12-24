@@ -1,0 +1,4 @@
+LIBRARY TMKnobProbe
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
