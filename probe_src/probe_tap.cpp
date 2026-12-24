@@ -329,6 +329,7 @@ struct AdviseParam {
 };
 
 static DWORD WINAPI AdviseThreadProc(LPVOID p) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     auto* ap = static_cast<AdviseParam*>(p);
     try {
         auto service = ap->diag.as<IVisualTreeService3>();
@@ -339,6 +340,7 @@ static DWORD WINAPI AdviseThreadProc(LPVOID p) {
 }
 
 static DWORD WINAPI UnadviseThreadProc(LPVOID p) {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     auto* ap = static_cast<AdviseParam*>(p);
     try {
         auto service = ap->diag.as<IVisualTreeService3>();
@@ -480,7 +482,7 @@ STDAPI DllCanUnloadNow() {
 }
 
 static std::wstring FixedLogPath() {
-    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v2.txt";
+    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v3.txt";
 }
 static void WriteLogFixed(const std::wstring& s) {
     AcquireSRWLockExclusive(&g_logLock);
@@ -505,7 +507,7 @@ static DWORD WINAPI InitThreadProc(LPVOID) {
     Sleep(500);
     WriteLogFixed(L"[InitThread] 在 explorer 进程内启动，PID=" + std::to_wstring(GetCurrentProcessId()));
 
-    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     WriteLogFixed(L"[InitThread] CoInitializeEx hr=" + FormatHex(hrCo));
 
     // 1. 在当前进程（explorer）内注册 COM 类工厂（内存注册，不依赖注册表）
