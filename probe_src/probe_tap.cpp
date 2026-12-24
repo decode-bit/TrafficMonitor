@@ -31,7 +31,7 @@ static HMODULE g_moduleHandle = nullptr;
 
 static void AppendLog(const std::wstring& text) {
     AcquireSRWLockExclusive(&g_logLock);
-    HANDLE h = CreateFileW(g_logPath.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v5.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER size{};
         if (GetFileSizeEx(h, &size) && size.QuadPart == 0) {
@@ -420,12 +420,8 @@ public:
 
         BSTR bstrInit = nullptr;
         HRESULT hrInit = diag->GetInitializationData(&bstrInit);
-        if (SUCCEEDED(hrInit) && bstrInit) {
-            AcquireSRWLockExclusive(&g_logLock);
-            g_logPath = bstrInit;
-            ReleaseSRWLockExclusive(&g_logLock);
-            SysFreeString(bstrInit);
-        }
+        AppendLog(L"[SetSite] GetInitializationData hr=" + FormatHex(hrInit) + L" 内容=[" + (bstrInit ? std::wstring(bstrInit) : L"<null>") + L"]");
+        if (bstrInit) SysFreeString(bstrInit);
 
         auto* heapCtx = new ProbeContext();
         heapCtx->diag = diag;
@@ -482,7 +478,7 @@ STDAPI DllCanUnloadNow() {
 }
 
 static std::wstring FixedLogPath() {
-    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v4.txt";
+    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v5.txt";
 }
 static void WriteLogFixed(const std::wstring& s) {
     AcquireSRWLockExclusive(&g_logLock);
