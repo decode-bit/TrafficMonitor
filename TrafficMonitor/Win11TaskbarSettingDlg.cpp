@@ -31,7 +31,6 @@ void CWin11TaskbarSettingDlg::DoDataExchange(CDataExchange* pDX)
     CBaseDialog::DoDataExchange(pDX);
     DDX_Control(pDX, IDC_WIDTET_WIDTH_EDIT, m_widgets_width_edit);
     DDX_Control(pDX, IDC_AVOID_SCOPE_COMBO, m_avoid_scope_combo);
-    DDX_Control(pDX, IDC_CROWDED_MODE_COMBO, m_crowded_mode_combo);
 }
 
 CString CWin11TaskbarSettingDlg::GetDialogName() const
@@ -104,13 +103,6 @@ BOOL CWin11TaskbarSettingDlg::OnInitDialog()
         m_data.auto_avoid_scope = 0;
     m_avoid_scope_combo.SetCurSel(m_data.auto_avoid_scope);
 
-    m_crowded_mode_combo.ResetContent();
-    m_crowded_mode_combo.AddString(theApp.m_str_table.LoadText(L"TXT_CROWDED_SHRINK").c_str());
-    m_crowded_mode_combo.AddString(theApp.m_str_table.LoadText(L"TXT_CROWDED_HIDE").c_str());
-    if (m_data.auto_avoid_crowded_mode < 0 || m_data.auto_avoid_crowded_mode > 1)
-        m_data.auto_avoid_crowded_mode = 0;
-    m_crowded_mode_combo.SetCurSel(m_data.auto_avoid_crowded_mode);
-
     UpdateAvoidScopeEnabled();
 
     return TRUE;  // return TRUE unless you set the focus to a control
@@ -138,8 +130,6 @@ void CWin11TaskbarSettingDlg::OnOK()
     m_data.auto_avoid_overlap = (IsDlgButtonChecked(IDC_AUTO_AVOID_OVERLAP_CHECK) != 0);
     int sel = m_avoid_scope_combo.GetCurSel();
     m_data.auto_avoid_scope = (sel >= 0 && sel <= 2) ? sel : 0;
-    int csel = m_crowded_mode_combo.GetCurSel();
-    m_data.auto_avoid_crowded_mode = (csel >= 0 && csel <= 1) ? csel : 0;
 
     CBaseDialog::OnOK();
 }
@@ -152,7 +142,6 @@ void CWin11TaskbarSettingDlg::OnBnClickedRestoreDefaultButton()
     m_widgets_width_edit.SetValue(160);
     CheckDlgButton(IDC_AUTO_AVOID_OVERLAP_CHECK, 1);
     m_avoid_scope_combo.SetCurSel(0);
-    m_crowded_mode_combo.SetCurSel(0);
     UpdateAvoidScopeEnabled();
 }
 
@@ -161,8 +150,6 @@ void CWin11TaskbarSettingDlg::UpdateAvoidScopeEnabled()
     BOOL enable = (IsDlgButtonChecked(IDC_AUTO_AVOID_OVERLAP_CHECK) != 0);
     EnableDlgCtrl(IDC_AVOID_SCOPE_STATIC, enable != 0);
     EnableDlgCtrl(IDC_AVOID_SCOPE_COMBO, enable != 0);
-    EnableDlgCtrl(IDC_CROWDED_MODE_STATIC, enable != 0);
-    EnableDlgCtrl(IDC_CROWDED_MODE_COMBO, enable != 0);
 }
 
 void CWin11TaskbarSettingDlg::OnBnClickedAutoAvoidOverlap()
