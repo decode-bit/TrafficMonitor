@@ -1306,7 +1306,24 @@ void CTrafficMonitorApp::CheckWindows11Taskbar()
     if (m_win_version.IsWindows11OrLater())
     {
         HWND hTaskbar = ::FindWindow(L"Shell_TrayWnd", NULL);
-        m_is_windows11_taskbar = (::FindWindowExW(hTaskbar, 0, L"Windows.UI.Composition.DesktopWindowContentBridge", NULL) != NULL);
+        HWND hBridge = ::FindWindowExW(hTaskbar, 0, L"Windows.UI.Composition.DesktopWindowContentBridge", NULL);
+        // Fallback: on some newer Windows 11 builds FindWindowExW fails to match DesktopWindowContentBridge
+        // by string class name (likely private atom table), misdetecting Win11 as the classic taskbar.
+        // Enumerate Shell_TrayWnd direct child windows and compare with GetClassNameW instead.
+        if (!hBridge && hTaskbar)
+        {
+            for (HWND hChild = ::GetWindow(hTaskbar, GW_CHILD); hChild != NULL; hChild = ::GetWindow(hChild, GW_HWNDNEXT))
+            {
+                wchar_t clsName[128] = {};
+                if (::GetClassNameW(hChild, clsName, static_cast<int>(_countof(clsName))) > 0 &&
+                    wcscmp(clsName, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0)
+                {
+                    hBridge = hChild;
+                    break;
+                }
+            }
+        }
+        m_is_windows11_taskbar = (hBridge != NULL);
     }
     else
     {
