@@ -491,6 +491,16 @@ static void WriteLogFixed(const std::wstring& s) {
 
 using PFN_IXDE = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWSTR);
 
+static HRESULT SafeCallIxdeInProc(PFN_IXDE fn, const wchar_t* loc) {
+    HRESULT hr = E_FAIL;
+    __try {
+        hr = fn(L"VisualDiagConnection1", GetCurrentProcessId(), nullptr, loc, CLSID_TMProbeTap, nullptr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        hr = static_cast<HRESULT>(0xE0000002);
+    }
+    return hr;
+}
+
 static DWORD WINAPI InitThreadProc(LPVOID) {
     Sleep(500);
     WriteLogFixed(L"[InitThread] 在 explorer 进程内启动，PID=" + std::to_wstring(GetCurrentProcessId()));
@@ -519,12 +529,7 @@ static DWORD WINAPI InitThreadProc(LPVOID) {
     GetModuleFileNameW(g_moduleHandle, location, MAX_PATH);
     WriteLogFixed(L"[InitThread] 自身路径=" + std::wstring(location));
 
-    HRESULT hrIxde = E_FAIL;
-    __try {
-        hrIxde = ixde(L"VisualDiagConnection1", GetCurrentProcessId(), nullptr, location, CLSID_TMProbeTap, nullptr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        hrIxde = static_cast<HRESULT>(0xE0000002);
-    }
+    HRESULT hrIxde = SafeCallIxdeInProc(ixde, location);
     WriteLogFixed(L"[InitThread] ixde 返回 hr=" + FormatHex(hrIxde));
     return 0;
 }

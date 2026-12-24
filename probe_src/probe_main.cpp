@@ -1,5 +1,6 @@
 ﻿#include <Windows.h>
 #include <cstdio>
+#include <cstdarg>
 #include <string>
 
 int main() {
