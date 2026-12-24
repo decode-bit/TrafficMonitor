@@ -236,7 +236,10 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
                 if (typeStr.find(L"Taskbar") != std::wstring::npos || typeStr.find(L"Tray") != std::wstring::npos || nameStr.find(L"RootGrid") != std::wstring::npos) {
                     data->taskbarLikeTypeNames[typeStr] += 1;
                 }
-                if (typeStr == L"SystemTray.SystemTrayFrame" && data->trayFrameHandles.size() < 4) {`n                    data->trayFrameHandles.push_back(element.Handle);`n                }`n                if (typeStr == L"Taskbar.TaskbarFrame" && data->taskbarFrameHandles.size() < 4) {
+                if (typeStr == L"SystemTray.SystemTrayFrame" && data->trayFrameHandles.size() < 4) {
+                    data->trayFrameHandles.push_back(element.Handle);
+                }
+                if (typeStr == L"Taskbar.TaskbarFrame" && data->taskbarFrameHandles.size() < 4) {
                     data->taskbarFrameHandles.push_back(element.Handle);
                     SetEvent(data->evtFound);
                 }
