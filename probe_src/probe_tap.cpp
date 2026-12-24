@@ -142,8 +142,8 @@ static void DumpTree(const FrameworkElement& el, const FrameworkElement& refEl, 
 
     std::wstring info = indent + L"- [" + cls + L"] name=\"" + name + L"\"";
     try {
-        int col = Grid::GetColumn(el);
-        int colspan = Grid::GetColumnSpan(el);
+        int col = Controls::Grid::GetColumn(el);
+        int colspan = Controls::Grid::GetColumnSpan(el);
         info += L" Col=" + std::to_wstring(col);
         if (colspan != 1) info += L" Span=" + std::to_wstring(colspan);
     } catch (...) {}
@@ -185,7 +185,7 @@ static void DumpTree(const FrameworkElement& el, const FrameworkElement& refEl, 
                     double aw = -1;
                     try { aw = cd.ActualWidth(); } catch (...) {}
                     wchar_t buf[160]{};
-                    swprintf_s(buf, L"C%u(W=%.1f T=%d Act=%.1f) ", c, gl.Value, static_cast<int>(gl.Type), aw);
+                    swprintf_s(buf, L"C%u(W=%.1f T=%d Act=%.1f) ", c, gl.Value, static_cast<int>(gl.GridUnitType), aw);
                     colInfo += buf;
                 } catch (...) {}
             }
@@ -456,11 +456,11 @@ struct SimpleFactory : winrt::implements<SimpleFactory<T>, IClassFactory, winrt:
         if (pUnkOuter) return CLASS_E_NOAGGREGATION;
         if (!ppvObject) return E_POINTER;
         *ppvObject = nullptr;
-        return winrt::make<T>().as(riid, ppvObject);
+        auto obj = winrt::make_self<T>(); return obj.as(riid, ppvObject);
     } catch (...) {
         return E_FAIL;
     }
-    HRESULT STDMETHODCALLTYPE LockServer(WINBOOL) noexcept override {
+    HRESULT STDMETHODCALLTYPE LockServer(BOOL) noexcept override {
         return S_OK;
     }
 };
@@ -468,7 +468,7 @@ struct SimpleFactory : winrt::implements<SimpleFactory<T>, IClassFactory, winrt:
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try {
     if (rclsid == CLSID_TMProbeTap) {
         *ppv = nullptr;
-        return winrt::make<SimpleFactory<TapObject>>().as(riid, ppv);
+        auto fac = winrt::make_self<SimpleFactory<TapObject>>(); return fac.as(riid, ppv);
     }
     return CLASS_E_CLASSNOTAVAILABLE;
 } catch (...) {
