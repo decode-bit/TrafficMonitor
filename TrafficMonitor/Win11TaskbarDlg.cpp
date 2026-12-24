@@ -4,6 +4,33 @@
 #include <vector>
 #include <set>
 
+namespace
+{
+    void UiDiagLog(const std::wstring& msg)
+    {
+        wchar_t tempDir[MAX_PATH]{};
+        std::wstring path = L"C:\\ProgramData\\tm_avoid_diag.log";
+        if (::GetTempPathW(MAX_PATH, tempDir) > 0)
+            path = std::wstring(tempDir) + L"tm_avoid_diag.log";
+        HANDLE hf = ::CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hf == INVALID_HANDLE_VALUE)
+            return;
+        wchar_t line[2048]{};
+        swprintf_s(line, _countof(line), L"[%llu][pid=%lu tid=%lu][UI] %s\r\n",
+            ::GetTickCount64(), ::GetCurrentProcessId(), ::GetCurrentThreadId(), msg.c_str());
+        int u8len = ::WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+        if (u8len > 0)
+        {
+            std::string u8(u8len, '\0');
+            ::WideCharToMultiByte(CP_UTF8, 0, line, -1, u8.data(), u8len, nullptr, nullptr);
+            DWORD written{ 0 };
+            ::WriteFile(hf, u8.data(), static_cast<DWORD>(u8len - 1), &written, nullptr);
+        }
+        ::CloseHandle(hf);
+    }
+}
+
 CWin11TaskbarDlg::~CWin11TaskbarDlg()
 {
     m_avoid_helper.Stop();
@@ -172,6 +199,10 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
         }
     }
 
+    static ULONGLONG s_lastDiagTick = 0;
+    std::wstring diagSummary = L"cands=" + std::to_wstring(cands.size()) + L" origW=" + std::to_wstring(m_window_width)
+        + L" curL=" + std::to_wstring(cur_screen_left) + L" bound=[" + std::to_wstring(bound_screen_left) + L"," + std::to_wstring(bound_screen_right) + L"] crowdMode=" + std::to_wstring(theApp.m_taskbar_data.auto_avoid_crowded_mode);
+
     for (const auto& cand : cands)
     {
         int candKey = cand.ToInt();
@@ -192,6 +223,9 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
         int target_screen_left = m_avoid_helper.Compute(origin_screen_left, m_window_width,
             bound_screen_left, bound_screen_right, theApp.m_taskbar_data.auto_avoid_scope, 2,
             cur_screen_left, hasPlace);
+
+        diagSummary += L" | cand=" + std::to_wstring(candKey) + L" w=" + std::to_wstring(m_window_width)
+            + L" hp=" + (hasPlace ? L"1" : L"0") + L" tgt=" + std::to_wstring(target_screen_left);
 
         if (hasPlace)
         {
@@ -215,8 +249,19 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
                 m_has_last_moved_rect = true;
             }
             Invalidate(FALSE);
+            if (force_adjust || ::GetTickCount64() - s_lastDiagTick > 1000)
+            {
+                s_lastDiagTick = ::GetTickCount64();
+                UiDiagLog(diagSummary + L" -> ACCEPTED");
+            }
             return;
         }
+    }
+
+    if (force_adjust || ::GetTickCount64() - s_lastDiagTick > 1000)
+    {
+        s_lastDiagTick = ::GetTickCount64();
+        UiDiagLog(diagSummary + L" -> ALL_FAILED_HIDE");
     }
 
     // 所有候选都放不下：恢复配置干净状态并暂时隐藏窗口，绝不在任何按钮上重叠显示
@@ -239,6 +284,9 @@ void CWin11TaskbarDlg::InitTaskbarWnd()
     m_hNotify = ::FindWindowEx(m_hTaskbar, 0, L"TrayNotifyWnd", NULL);
     m_hStart = ::FindWindowEx(m_hTaskbar, nullptr, L"Start", NULL);
     ::GetWindowRect(m_hNotify, m_rcNotify);
+    UiDiagLog(L"InitTaskbarWnd called! m_hTaskbar=" + std::to_wstring(reinterpret_cast<UINT_PTR>(m_hTaskbar))
+        + L" m_hWnd=" + std::to_wstring(reinterpret_cast<UINT_PTR>(GetSafeHwnd()))
+        + L" m_hNotify=" + std::to_wstring(reinterpret_cast<UINT_PTR>(m_hNotify)));
     m_avoid_helper.Start(m_hTaskbar, GetSafeHwnd());
 }
 
