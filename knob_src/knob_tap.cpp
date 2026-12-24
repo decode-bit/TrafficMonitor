@@ -824,7 +824,7 @@ using PFN_IXDE = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWS
 static HRESULT SafeCallIxdeInProc(PFN_IXDE fn, const wchar_t* loc) {
     HRESULT hr = E_FAIL;
     __try {
-        hr = fn(L"VisualDiagConnectionKnob2", GetCurrentProcessId(), L"", loc, CLSID_TMKnobTap, nullptr);
+        hr = fn(L"VisualDiagConnection1", GetCurrentProcessId(), L"", loc, CLSID_TMKnobTap, nullptr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         hr = static_cast<HRESULT>(0xE0000002);
     }
