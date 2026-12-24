@@ -1,6 +1,8 @@
 ﻿#include <Windows.h>
 #include <objbase.h>
 #include <cstdio>
+#include <string>
+#include <cwchar>
 
 using PFN_IXDE = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWSTR);
 
