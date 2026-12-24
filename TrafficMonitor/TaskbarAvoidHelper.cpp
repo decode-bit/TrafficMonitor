@@ -622,6 +622,18 @@ int CTaskbarAvoidHelper::Compute(int origin_screen_left, int width, int bound_sc
         return (std::max)(bound_screen_left, (std::min)(pos, max_left));
     };
 
+    static ULONGLONG s_lastCalcLog = 0;
+    if (::GetTickCount64() - s_lastCalcLog > 1500)
+    {
+        s_lastCalcLog = ::GetTickCount64();
+        std::wstring ms = L"";
+        for (size_t i = 0; i < ranges.merged.size() && i < 6; ++i)
+            ms += L" [" + std::to_wstring(ranges.merged[i].first) + L"," + std::to_wstring(ranges.merged[i].second) + L"]";
+        DiagLog(L"Compute detail: originL=" + std::to_wstring(origin_screen_left) + L" w=" + std::to_wstring(width)
+            + L" anchorMode=" + std::to_wstring(m_anchor_mode) + L" origNoOverlap=" + std::to_wstring(origin_no_overlap ? 1 : 0)
+            + L" mergedCount=" + std::to_wstring(ranges.merged.size()) + L" merged:" + ms);
+    }
+
     if (m_anchor_mode == 0)
     {
         if (origin_ok_stay)

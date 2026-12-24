@@ -244,7 +244,24 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
                 || m_last_moved_rect.left != m_rect.left || m_last_moved_rect.Width() != m_rect.Width()
                 || m_last_moved_rect.top != m_rect.top || m_last_moved_rect.Height() != m_rect.Height())
             {
+                HWND hp = ::GetParent(m_hWnd);
+                wchar_t hpCls[64]{};
+                ::GetClassNameW(hp, hpCls, 64);
+                POINT pt00{ 0, 0 };
+                ::ClientToScreen(hp, &pt00);
+                CRect rcBefore{};
+                ::GetWindowRect(m_hWnd, &rcBefore);
+                CRect rectToMove = m_rect;
                 MoveWindow(m_rect);
+                CRect rcAfter{};
+                ::GetWindowRect(m_hWnd, &rcAfter);
+                UiDiagLog(L"MoveWindow exec: hParent=" + std::to_wstring(reinterpret_cast<UINT_PTR>(hp))
+                    + L" hpCls=" + hpCls + L" parentClientOrgScrX=" + std::to_wstring(pt00.x)
+                    + L" m_hTaskbarL=" + std::to_wstring(m_rcTaskbar.left) + L" ptOrg.x=" + std::to_wstring(ptOrg.x)
+                    + L" tgtScrL=" + std::to_wstring(target_screen_left) + L" style=0x" + std::to_wstring(::GetWindowLong(m_hWnd, GWL_STYLE))
+                    + L" cannotInsert=" + std::to_wstring(m_connot_insert_to_task_bar ? 1 : 0)
+                    + L" beforeScrL=" + std::to_wstring(rcBefore.left) + L" passClientL=" + std::to_wstring(rectToMove.left)
+                    + L" afterScrL=" + std::to_wstring(rcAfter.left));
                 m_last_moved_rect = m_rect;
                 m_has_last_moved_rect = true;
             }
