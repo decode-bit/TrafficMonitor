@@ -479,10 +479,22 @@ STDAPI DllCanUnloadNow() {
     return S_FALSE;
 }
 
+static void WriteEarlyAscii(const char* s) {
+    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_dll_loaded.log", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        char buf[256];
+        int len = wsprintfA(buf, "[%lu] %s\r\n", GetCurrentProcessId(), s);
+        DWORD written = 0;
+        WriteFile(h, buf, len, &written, nullptr);
+        CloseHandle(h);
+    }
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_moduleHandle = hModule;
         DisableThreadLibraryCalls(hModule);
+        WriteEarlyAscii("TMProbeTap DLL_PROCESS_ATTACH");
     }
     return TRUE;
 }
