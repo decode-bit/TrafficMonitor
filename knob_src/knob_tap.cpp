@@ -650,8 +650,8 @@ static std::wstring ReadWholeFile(const wchar_t* path) {
     return buf;
 }
 
-static bool SafeConvertHandleToFE(InstanceHandle h, FrameworkElement* outFe) {
-    if (!g_diag || !h || !outFe) return false;
+static bool SafeConvertHandleToFE(InstanceHandle h, FrameworkElement& outFe) {
+    if (!g_diag || !h) return false;
     ::IInspectable* raw = nullptr;
     HRESULT hr = g_diag->GetIInspectableFromHandle(h, &raw);
     if (FAILED(hr) || !raw) return false;
@@ -660,7 +660,7 @@ static bool SafeConvertHandleToFE(InstanceHandle h, FrameworkElement* outFe) {
     void* abi = nullptr;
     HRESULT qhr = ins->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi);
     if (FAILED(qhr) || !abi) return false;
-    outFe->attach(abi);
+    outFe = FrameworkElement{abi, take_ownership_from_abi};
     return true;
 }
 
@@ -670,11 +670,10 @@ static double SafeGetActW(FrameworkElement fe) {
 
 static void DoLocateFrame() {
     AppendLog(L"[Locate] 开始定位 frameHandles=" + std::to_wstring(g_frameHandles.size()) + L" trayHandles=" + std::to_wstring(g_trayHandles.size()));
-    // 托盘宽取最大的 SystemTray 宽度
     double maxTrayW = 0;
     for (auto hT : g_trayHandles) {
         FrameworkElement tFe{nullptr};
-        if (SafeConvertHandleToFE(hT, &tFe)) {
+        if (SafeConvertHandleToFE(hT, tFe)) {
             double w = SafeGetActW(tFe);
             if (w > maxTrayW) maxTrayW = w;
         }
@@ -684,7 +683,7 @@ static void DoLocateFrame() {
     double bestW = 0;
     for (size_t i = 0; i < g_frameHandles.size(); ++i) {
         FrameworkElement fe{nullptr};
-        if (!SafeConvertHandleToFE(g_frameHandles[i], &fe)) {
+        if (!SafeConvertHandleToFE(g_frameHandles[i], fe)) {
             AppendLog(L"[Locate] frame#" + std::to_wstring(i) + L" 转 FE 失败");
             continue;
         }
