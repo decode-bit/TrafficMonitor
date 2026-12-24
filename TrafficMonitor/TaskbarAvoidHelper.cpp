@@ -36,44 +36,6 @@ struct CTaskbarAvoidHelper::SharedContext
 #ifndef COMPILE_FOR_WINXP
 namespace
 {
-    // 诊断日志：临时用于定位后台探测卡点（问题解决后移除或保留最小量）
-    void DiagLog(const std::wstring& msg)
-    {
-        wchar_t tempDir[MAX_PATH]{};
-        std::wstring path = L"C:\\ProgramData\\tm_avoid_diag.log";
-        if (::GetTempPathW(MAX_PATH, tempDir) > 0)
-            path = std::wstring(tempDir) + L"tm_avoid_diag.log";
-
-        HANDLE hf = ::CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
-            nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (hf == INVALID_HANDLE_VALUE)
-            return;
-
-        DWORD pid = ::GetCurrentProcessId();
-        DWORD tid = ::GetCurrentThreadId();
-        ULONGLONG now = ::GetTickCount64();
-        wchar_t line[2048]{};
-        swprintf_s(line, _countof(line), L"[%llu][pid=%lu tid=%lu] %s\r\n", now, pid, tid, msg.c_str());
-
-        // 转为 UTF-8 便于直接阅读
-        int u8len = ::WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-        if (u8len > 0)
-        {
-            std::string u8(u8len, '\0');
-            ::WideCharToMultiByte(CP_UTF8, 0, line, -1, u8.data(), u8len, nullptr, nullptr);
-            DWORD written{ 0 };
-            ::WriteFile(hf, u8.data(), static_cast<DWORD>(u8len - 1), &written, nullptr);
-        }
-        ::CloseHandle(hf);
-    }
-
-    std::wstring HrStr(HRESULT hr)
-    {
-        wchar_t buf[32]{};
-        swprintf_s(buf, _countof(buf), L"0x%08X", static_cast<unsigned int>(hr));
-        return std::wstring(buf);
-    }
-
     void PushInterval(std::vector<std::pair<int, int>>& out, int left_scr, int right_scr)
     {
         if (right_scr > left_scr)
@@ -177,20 +139,13 @@ namespace
         if (pAuto == nullptr || pRoot == nullptr || pCond == nullptr || pCache == nullptr)
             return;
 
-        ULONGLONG t0 = ::GetTickCount64();
         CComPtr<IUIAutomationElementArray> pArray;
-        HRESULT hrFind = pRoot->FindAllBuildCache(TreeScope_Descendants, pCond, pCache, &pArray);
-        DiagLog(L"FindAllBuildCache hr=" + HrStr(hrFind) + L" ms=" + std::to_wstring(::GetTickCount64() - t0));
-        if (FAILED(hrFind) || pArray == nullptr)
+        if (FAILED(pRoot->FindAllBuildCache(TreeScope_Descendants, pCond, pCache, &pArray)) || pArray == nullptr)
             return;
 
         int count{ 0 };
         if (FAILED(pArray->get_Length(&count)) || count <= 0)
-        {
-            DiagLog(L"get_Length failed or count=0, count=" + std::to_wstring(count));
             return;
-        }
-        DiagLog(L"Uia count=" + std::to_wstring(count));
 
         int taskbar_h = rc_taskbar.bottom - rc_taskbar.top;
         for (int i = 0; i < count; ++i)
@@ -231,20 +186,16 @@ namespace
             int right_scr = (std::min)(static_cast<int>(r.right), notify_left_screen - margin_x);
             PushInterval(out, left_scr, right_scr);
         }
-        DiagLog(L"CollectUiaButtonRectsCached done, out intervals=" + std::to_wstring(out.size()) + L" totalMs=" + std::to_wstring(::GetTickCount64() - t0));
     }
 
     void ProbeLoop(std::shared_ptr<CTaskbarAvoidHelper::SharedContext> ctx)
     {
-        DiagLog(L"ProbeLoop STARTED!");
-        // 后台线程调用跨进程 UIA 必须使用 MTA，STA 无线程消息泵会导致 RPC 卡死/超时
+        // 后台线程调用跨进程 UIA 使用 MTA，并通过批量缓存请求避免阻塞
         HRESULT hr_com = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        DiagLog(L"CoInitializeEx hr=" + HrStr(hr_com));
         bool need_uninit = SUCCEEDED(hr_com);
 
         CComPtr<IUIAutomation> pAuto;
-        HRESULT hr_create = ::CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation, reinterpret_cast<void**>(&pAuto));
-        DiagLog(L"CoCreateInstance(CUIAutomation) hr=" + HrStr(hr_create));
+        ::CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation, reinterpret_cast<void**>(&pAuto));
 
         CComPtr<IUIAutomationCondition> pCond;
         CComPtr<IUIAutomationCacheRequest> pCache;
@@ -254,9 +205,8 @@ namespace
             ::VariantInit(&condVal);
             condVal.vt = VT_I4;
             condVal.lVal = 50000L; // UIA_ButtonControlTypeId
-            HRESULT hr_cond = pAuto->CreatePropertyCondition(UIA_ControlTypePropertyId, condVal, &pCond);
+            pAuto->CreatePropertyCondition(UIA_ControlTypePropertyId, condVal, &pCond);
             ::VariantClear(&condVal);
-            DiagLog(L"CreatePropertyCondition hr=" + HrStr(hr_cond));
 
             if (SUCCEEDED(pAuto->CreateCacheRequest(&pCache)) && pCache != nullptr)
             {
@@ -273,12 +223,8 @@ namespace
         if (h_tray_main != nullptr)
             ::GetWindowThreadProcessId(h_tray_main, &explorer_pid);
 
-        int loopIdx = 0;
         while (!ctx->stop_flag.load())
         {
-            ++loopIdx;
-            bool verbose = (loopIdx <= 5) || (loopIdx % 10 == 0);
-            ULONGLONG loopT0 = ::GetTickCount64();
             // Explorer 重启后任务栏句柄会变，自动重取
             HWND h_taskbar_cur = ctx->h_taskbar;
             if (!::IsWindow(h_taskbar_cur))
@@ -307,24 +253,14 @@ namespace
                 std::vector<std::pair<int, int>> obstacles;
 
                 // 1. 系统任务栏按钮（仅保留能放入通知区左侧的部分，区间均为屏幕绝对坐标）
-                if (verbose)
-                    DiagLog(L"loop " + std::to_wstring(loopIdx) + L" before ElementFromHandle, h_taskbar=" + std::to_wstring(reinterpret_cast<UINT_PTR>(h_taskbar_cur))
-                        + L" rc=[" + std::to_wstring(rc_taskbar.left) + L"," + std::to_wstring(rc_taskbar.right) + L"] notifyL=" + std::to_wstring(notify_left_screen));
                 if (pAuto != nullptr)
                 {
                     CComPtr<IUIAutomationElement> pRoot;
-                    ULONGLONG tElem = ::GetTickCount64();
-                    HRESULT hrElem = pAuto->ElementFromHandle(h_taskbar_cur, &pRoot);
-                    if (verbose)
-                        DiagLog(L"ElementFromHandle hr=" + HrStr(hrElem) + L" ms=" + std::to_wstring(::GetTickCount64() - tElem));
-                    if (SUCCEEDED(hrElem) && pRoot != nullptr)
+                    if (SUCCEEDED(pAuto->ElementFromHandle(h_taskbar_cur, &pRoot)) && pRoot != nullptr)
                     {
                         CollectUiaButtonRectsCached(pAuto, pRoot, pCond, pCache, rc_taskbar, notify_left_screen, margin_x, obstacles);
                     }
                 }
-
-                if (verbose)
-                    DiagLog(L"before EnumWindows/EnumChildWindows, uia obstacles=" + std::to_wstring(obstacles.size()));
 
                 // 2. 第三方程序嵌入任务栏的其他窗口（屏幕绝对坐标）
                 Win32EnumContext enum_ctx;
@@ -345,22 +281,6 @@ namespace
                     ctx->obstacles = std::move(obstacles);
                     ctx->last_update_tick = ::GetTickCount64();
                 }
-                if (verbose)
-                {
-                    std::wstring iv;
-                    int shown = 0;
-                    for (const auto& p : ctx->obstacles)
-                    {
-                        if (shown++ >= 30) break;
-                        iv += L" [" + std::to_wstring(p.first) + L"," + std::to_wstring(p.second) + L"]";
-                    }
-                    DiagLog(L"loop " + std::to_wstring(loopIdx) + L" UPDATED last_update_tick=" + std::to_wstring(ctx->last_update_tick)
-                        + L" totalObstacles=" + std::to_wstring(ctx->obstacles.size()) + L" ms=" + std::to_wstring(::GetTickCount64() - loopT0) + L" intervals:" + iv);
-                }
-            }
-            else if (verbose)
-            {
-                DiagLog(L"loop skipped GetWindowRect check! h_taskbar_cur=" + std::to_wstring(reinterpret_cast<UINT_PTR>(h_taskbar_cur)));
             }
 
             // 500ms 更新一次，兼顾灵敏度与开销
@@ -519,14 +439,6 @@ int CTaskbarAvoidHelper::Compute(int origin_screen_left, int width, int bound_sc
     // 探测数据尚未就绪或超时：先保持当前实际位置（不触发隐藏），数据恢复后下一轮立即修正
     if (last_tick == 0 || (::GetTickCount64() - last_tick) > 15000)
     {
-        static ULONGLONG s_lastNotReadyLog = 0;
-        if (::GetTickCount64() - s_lastNotReadyLog > 2000)
-        {
-            s_lastNotReadyLog = ::GetTickCount64();
-            DiagLog(L"Compute NOT_READY: m_ctx_null=" + std::to_wstring(m_ctx == nullptr ? 1 : 0)
-                + L" last_tick=" + std::to_wstring(last_tick) + L" now=" + std::to_wstring(::GetTickCount64())
-                + L" curL=" + std::to_wstring(cur_screen_left) + L" w=" + std::to_wstring(width));
-        }
         m_anchor_mode = 0;
         out_has_place = true;
         return cur_screen_left;
@@ -621,18 +533,6 @@ int CTaskbarAvoidHelper::Compute(int origin_screen_left, int width, int bound_sc
         int max_left = (std::max)(bound_screen_left, bound_screen_right - width);
         return (std::max)(bound_screen_left, (std::min)(pos, max_left));
     };
-
-    static ULONGLONG s_lastCalcLog = 0;
-    if (::GetTickCount64() - s_lastCalcLog > 1500)
-    {
-        s_lastCalcLog = ::GetTickCount64();
-        std::wstring ms = L"";
-        for (size_t i = 0; i < ranges.merged.size() && i < 6; ++i)
-            ms += L" [" + std::to_wstring(ranges.merged[i].first) + L"," + std::to_wstring(ranges.merged[i].second) + L"]";
-        DiagLog(L"Compute detail: originL=" + std::to_wstring(origin_screen_left) + L" w=" + std::to_wstring(width)
-            + L" anchorMode=" + std::to_wstring(m_anchor_mode) + L" origNoOverlap=" + std::to_wstring(origin_no_overlap ? 1 : 0)
-            + L" mergedCount=" + std::to_wstring(ranges.merged.size()) + L" merged:" + ms);
-    }
 
     if (m_anchor_mode == 0)
     {
