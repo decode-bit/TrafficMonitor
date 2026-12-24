@@ -15,7 +15,7 @@ permissions:
 jobs:
   build_standard:
     name: Build Standard x64 (with temperature support)
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -58,7 +58,7 @@ jobs:
 
   build_lite:
     name: Build Lite x64
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
@@ -93,7 +93,7 @@ jobs:
 
   publish_release:
     name: Publish Release Assets
-    runs-on: windows-latest
+    runs-on: windows-2022
     if: ${{ always() && (needs.build_standard.result == 'success' || needs.build_lite.result == 'success') }}
     needs: [ build_standard, build_lite ]
     steps:
