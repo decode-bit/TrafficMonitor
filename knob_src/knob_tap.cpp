@@ -151,6 +151,8 @@ static double GetScale() {
     return 2.0;
 }
 
+static void* g_mainFrameSharedPtr = nullptr; // 指向 g_ctx->frame 的地址
+
 static void ScreenPos(const FrameworkElement& el, int& sx, int& sy, int& sw) {
     sx = sy = sw = 0;
     try {
@@ -158,10 +160,13 @@ static void ScreenPos(const FrameworkElement& el, int& sx, int& sy, int& sw) {
         if (g_hTaskbar) GetWindowRect(g_hTaskbar, &tr);
         double scale = GetScale();
         double baseX = 0;
-        if (g_ctx && g_ctx->frame) {
-            auto ftr = (*g_ctx->frame).TransformToVisual(nullptr);
-            auto fp0 = ftr.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
-            baseX = tr.left - fp0.X * scale;
+        if (g_mainFrameSharedPtr) {
+            auto& fref = *static_cast<std::shared_ptr<FrameworkElement>*>(g_mainFrameSharedPtr);
+            if (fref) {
+                auto ftr = (*fref).TransformToVisual(nullptr);
+                auto fp0 = ftr.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
+                baseX = tr.left - fp0.X * scale;
+            }
         } else {
             baseX = tr.left;
         }
@@ -916,6 +921,7 @@ static void DoLocateFrame() {
         if (hasRep && w > bestW) {
             bestW = w;
             g_ctx->frame = std::make_shared<FrameworkElement>(fe);
+            g_mainFrameSharedPtr = &g_ctx->frame;
         }
     }
     AppendLog(L"[Locate] 定位结果=" + std::to_wstring(g_ctx->frame && *g_ctx->frame ? 1 : 0) + L" 最宽W=" + std::to_wstring(bestW) + L" trayDip=" + std::to_wstring(g_ctx->trayDip));
