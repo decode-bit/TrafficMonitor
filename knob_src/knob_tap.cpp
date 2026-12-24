@@ -635,17 +635,6 @@ static std::wstring ReadHandleValStr(InstanceHandle vh) {
     ::IInspectable* raw = nullptr;
     if (FAILED(g_diag->GetIInspectableFromHandle(vh, &raw)) || !raw) return L"<err>";
     winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
-    // 先拿运行时类名（值类型装箱后类名包含类型信息，数值通过 IStringable 或已知接口读）
-    try {
-        winrt::com_ptr<winrt::Windows::Foundation::IStringable> istr;
-        if (SUCCEEDED(ins->QueryInterface(IID_PPV_ARGS(istr.put()))) && istr) {
-            hstring hs = istr->ToString();
-            std::wstring s = std::wstring(hs.c_str());
-            if (s != L"" && s.rfind(L"Windows.", 0) != 0 && s.rfind(L"Microsoft.", 0) != 0 && s.rfind(L"Taskbar.", 0) != 0) return s;
-        }
-    } catch (...) {}
-    // 拆箱基本类型：IBox 在 WinRT 中接口 IID 规则不同，改用 WindowsRuntimeMarshal 太复杂；
-    // 使用 IPropertyValue (Windows.Foundation.IPropertyValue) —— WinRT 所有装箱值类型都实现 IPropertyValue！
     try {
         // IID_IPropertyValue = {4BD682DD-7554-40E9-9A9B-82654EDE7E62}
         IID iidPropVal = {0x4BD682DD, 0x7554, 0x40E9, {0x9A, 0x9B, 0x82, 0x65, 0x4E, 0xDE, 0x7E, 0x62}};
@@ -748,12 +737,12 @@ static void DumpHierarchyExact() {
     auto rep = FindByName(f0, L"TaskbarFrameRepeater", 0, 5);
     if (rep) {
         dumpOne(L"Repeater", rep);
-        auto p = rep.Parent();
+        auto p = Windows::UI::Xaml::Media::VisualTreeHelper::GetParent(rep);
         if (p) {
             try {
                 FrameworkElement pfe = p.as<FrameworkElement>();
                 dumpOne(L"Repeater父", pfe);
-                auto gp = p.Parent();
+                auto gp = Windows::UI::Xaml::Media::VisualTreeHelper::GetParent(p);
                 if (gp) {
                     try { FrameworkElement gfe = gp.as<FrameworkElement>(); dumpOne(L"Repeater祖父", gfe); } catch (...) {}
                 }
@@ -768,13 +757,6 @@ static void DumpHierarchyExact() {
                 AppendLog(L"[H] 可见项#" + std::to_wstring(i) + L" " + SafeClassName(btns[i]) + L" name=" + SafeName(btns[i]) + L" X=" + std::to_wstring(x) + L" W=" + std::to_wstring(w));
             }
         }
-    }
-    // 同时找托盘位置：遍历 Frame 根父级的子孙里类名含 SystemTray / SystemTrayFrame 的元素
-    auto rootP = f0.Parent();
-    for (int depth = 0; depth < 4 && rootP; ++depth) {
-        try { rootP = rootP.Parent(); } catch (...) { rootP = nullptr; }
-        if (!rootP) break;
-        // 用 XamlRoot 的 Content 更稳妥，但这里沿父链找兄弟节点
     }
 }
 static std::vector<unsigned int> FindPropIndices(InstanceHandle h, const std::wstring& propName, const std::wstring& clsNameHint) {
