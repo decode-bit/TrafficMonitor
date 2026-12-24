@@ -527,14 +527,15 @@ namespace {
             mp->trayLeftScreenPx = static_cast<double>(rcTray.right) - g_trayReservePx;
 
             // 3. Repeater 左对齐、左边距 8 DIP（不碰外层 TaskbarFrame 和 BackgroundControl）
+            // 注意：这里纠正容器属性时绝不能刷新 g_settleUntilTick！
+            // 系统重排（开关窗口等）可能频繁改回 Margin/HA，若每次都重置 settle 计时器，
+            // 而 worker 每 250ms 跑一次，会导致第 5 步闭环永远等不到 settle 到期而彻底锁死。
             if (rep.HorizontalAlignment() != HorizontalAlignment::Left) {
-                rep.HorizontalAlignment(HorizontalAlignment::Left);
-                g_settleUntilTick = GetTickCount64() + 600;
+                try { rep.HorizontalAlignment(HorizontalAlignment::Left); } catch (...) {}
             }
             Thickness m = rep.Margin();
             if (std::abs(m.Left - 8.0f) > 0.2f || std::abs(m.Right) > 0.2f) {
-                rep.Margin(Thickness{8.0f, m.Top, 0.0f, m.Bottom});
-                g_settleUntilTick = GetTickCount64() + 600;
+                try { rep.Margin(Thickness{8.0f, m.Top, 0.0f, m.Bottom}); } catch (...) {}
             }
 
             double repLeftPx = 0.0, repW = 0.0;
@@ -548,9 +549,8 @@ namespace {
             if (repMaxWidthDip > 2400.0) repMaxWidthDip = 2400.0;
 
             double curRepMaxW = rep.MaxWidth();
-            if (!std::isfinite(curRepMaxW) || std::abs(curRepMaxW - repMaxWidthDip) > 1.5) {
-                rep.MaxWidth(repMaxWidthDip);
-                g_settleUntilTick = GetTickCount64() + 600;
+            if (!std::isfinite(curRepMaxW) || std::abs(curRepMaxW - repMaxWidthDip) > 4.0) {
+                try { rep.MaxWidth(repMaxWidthDip); } catch (...) {}
             }
 
             // 4. 收集当前在屏可见应用按钮，测最右边缘与是否被压进窄标签档
@@ -565,40 +565,26 @@ namespace {
                 }
             }
 
-            bool compressed = false;
             size_t nb = visBtns.size();
-            if (nb >= 3) {
-                std::map<long, int> buckets;
-                int maxBucket = 0;
-                long modeW = 0;
-                for (auto& b : visBtns) {
-                    long wpx = std::lround(b.ActualWidth() * scale);
-                    int c = ++buckets[wpx / 3];
-                    if (c > maxBucket) { maxBucket = c; modeW = wpx; }
-                }
-                // 若 60% 以上按钮宽度挤在同一窄宽（远小于我们的上限），说明布局器掉进了窄标签档
-                if (maxBucket * 10 >= static_cast<int>(nb) * 6 && modeW < static_cast<long>(160.0 * scale)) {
-                    compressed = true;
-                }
-            }
 
-            // 5. 死区闭环调整按钮上限 btnCapDip（只在布局已稳定 settle 后调节，绝不抖动）
-            // 关键规律：TaskbarCollapsibleLayout 在期望总宽 > 可用宽时，会按比例/分摊把按钮压窄并铺满可用宽度，
-            // 导致按钮群右边缘死死顶在目标右边界（富余 slack ≈ 0），各按钮宽度也不一定相同（轻度压缩）；
-            // 反之当期望总宽 < 可用宽（宽松档）时，按钮按自然宽度排布后右边缘会留出明显富余（slack > 10px）。
-            // 因此以“右边缘富余 slack”为核心反馈信号：顶死即降上限，富余过大才升上限，死区内锁定不动。
+            // 5. 死区闭环调整按钮上限 btnCapDip（只由本步骤自己维护 g_settleUntilTick，绝不被容器属性刷新阻塞）
+            // 核心规律：HA=Left 下，若按钮总期望宽 > 容器可用宽，布局器会把按钮压窄并铺满到目标右边界（slack ≈ 0）；
+            // 若按钮总期望宽 < 可用宽，按钮按 min(自然宽, btnCapDip) 排布并留出富余（slack > 0）。
+            // 因此：只有右边缘顶死/越过目标右边界（slack < 12px）才是真的空间不足，才下调上限；
+            // 只要右边缘离目标边界还有明显富余（slack > 90px），哪怕当前按钮偏窄（例如窗口数刚减少），也必须上调上限放宽按钮，
+            // 绝不使用“同宽占比”在富余时误减上限（否则会出现越窄越减的反向恶性循环）。
             double slackPx = targetRightPx - maxBtnRight;
             ULONGLONG nowT = GetTickCount64();
             if (nowT >= g_settleUntilTick && nb > 0) {
-                if (compressed || slackPx < 12.0 || maxBtnRight > targetRightPx + 2.0) {
-                    double nextCap = g_btnCapDip - (compressed ? 6.0 : 3.0);
+                if (slackPx < 12.0 || maxBtnRight > targetRightPx + 2.0) {
+                    double nextCap = g_btnCapDip - 3.0;
                     if (nextCap < 96.0) nextCap = 96.0;
                     if (nextCap != g_btnCapDip) {
                         g_btnCapDip = nextCap;
                         g_settleUntilTick = nowT + 450;
                     }
                 } else if (slackPx > 90.0 && g_btnCapDip < 156.0) {
-                    g_btnCapDip = g_btnCapDip + 1.0;
+                    g_btnCapDip = g_btnCapDip + 3.0;
                     if (g_btnCapDip > 156.0) g_btnCapDip = 156.0;
                     g_settleUntilTick = nowT + 450;
                 }
