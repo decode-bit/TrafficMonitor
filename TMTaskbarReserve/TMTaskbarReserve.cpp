@@ -808,13 +808,21 @@ static bool g_cleanedBtnCapsOnce = false;
         auto* mp = static_cast<SlotParam*>(p);
         mp->ok = true;
         try {
-            // 必须用 ClearValue 清除本地修改值，而非把基线数值写回：
-            // 写回具体数值会作为 LocalValue 覆盖系统原生样式/绑定表达式，导致宽度与对齐锁死；
-            // ClearValue 才能让系统原生排布（居中、默认按钮上限）完整重新接管。
+            // Margin 与 MaxWidth 用 ClearValue 清回样式默认，让按钮宽度随系统开关窗自然更新；
+            // 注意 HorizontalAlignment 不能直接 ClearValue：部分任务栏实例清回默认 Stretch 且系统因内部缓存
+            // dirty-check 不重算 Margin 时会停在 Margin=0 左排（x=0 贴边）。故按系统任务栏对齐设置显式恢复原生对齐。
             if (g_rep && *g_rep) {
                 try { (*g_rep).ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
-                try { (*g_rep).ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
                 try { (*g_rep).ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
+                bool alignLeft = false;
+                try {
+                    DWORD alVal = 1, cbAl = sizeof(alVal);
+                    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+                                     L"TaskbarAl", RRF_RT_REG_DWORD, nullptr, &alVal, &cbAl) == ERROR_SUCCESS) {
+                        alignLeft = (alVal == 0);
+                    }
+                } catch (...) {}
+                try { (*g_rep).HorizontalAlignment(alignLeft ? HorizontalAlignment::Left : HorizontalAlignment::Center); } catch (...) {}
             }
 
             // 清除所有应用按钮（含当前视觉树内与本轮改过的）的本地 MaxWidth，恢复样式默认 180 DIP
