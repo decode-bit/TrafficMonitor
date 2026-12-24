@@ -4,11 +4,12 @@
 // 原理（彻底绕开“压 TaskbarFrame 宽度导致右侧磨砂背景被剪掉”的障碍）：
 //   外层 Taskbar.TaskbarFrame 和它的 BackgroundControl 完全不碰，任务栏磨砂背景永远 100% 满宽连续。
 //   只对按钮列表容器 TaskbarFrameRepeater（内部 ItemsRepeater）做三件事：
-//     1) HorizontalAlignment 改为 Left（从屏幕左侧紧凑排布，不在中间撑出荒诞空洞）；
-//     2) Margin.Left 设为 8 DIP，MaxWidth 设为“目标右边界 + 托盘预留宽”换算出的上限；
-//     3) 给应用按钮 Taskbar.TaskListButton 设置 MaxWidth 上限（默认 156 DIP = 312px @200%），
-//        配合每秒数次的死区闭环微调：确保任务栏原生 TaskbarCollapsibleLayout 始终停留在宽松标签档
-//       （不会触发统一压成窄标签的截字档），同时按钮群最右边缘严格不超过 TM 窗口左边界。
+//     1) HorizontalAlignment 设为 Center（在“任务栏左边缘 ~ TM 左边缘前 12px”的可用安全区间内居中，
+//        按钮少时左右留白均匀不贴左边缘，按钮多时用满整个安全区间）；
+//     2) 通过固定的 Margin.Left / Margin.Right 圈定上述安全区间，并设固定 MaxWidth = 安全区间宽度，
+//        数学上保证容器右边缘永不越过 TM 左侧安全线（不触碰外层磨砂背景，也不浪费左侧空间）；
+//     3) 给应用按钮 Taskbar.TaskListButton 设置恒定 MaxWidth 上限（126 DIP），
+//        设好后稳态绝不重复写属性，开关窗口的排版与恢复动画 100% 交给 Windows 原生布局器一次完成。
 //   TrafficMonitor 窗口本身继续由官方原版逻辑紧贴系统托盘左侧摆放，完整显示、不精简、不隐藏。
 //
 // 安全与还原：
@@ -373,6 +374,34 @@ static bool g_cleanedBtnCapsOnce = false;
         } catch (...) { return false; }
     }
 
+    // 测量按钮容器直接父容器的屏幕左边缘与宽度（像素），用于精确计算左右 Margin 圈定居中安全区
+    static bool ParentScreenRectPx(const FrameworkElement& el, double scale, double& outX, double& outW) {
+        outX = 0; outW = 0;
+        try {
+            HWND hTray = GetActiveTrayHwnd();
+            if (!hTray) return false;
+            RECT tr{};
+            if (!GetWindowRect(hTray, &tr)) return false;
+            double baseX = static_cast<double>(tr.left);
+            if (g_frame && *g_frame) {
+                auto ftr = (*g_frame).TransformToVisual(nullptr);
+                auto fp0 = ftr.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
+                baseX = static_cast<double>(tr.left) - fp0.X * scale;
+            }
+            auto pObj = Media::VisualTreeHelper::GetParent(el);
+            if (!pObj) return false;
+            auto pFe = pObj.try_as<FrameworkElement>();
+            if (!pFe) return false;
+            double pw = pFe.ActualWidth();
+            if (pw <= 10.0) return false;
+            auto ptr1 = pFe.TransformToVisual(nullptr);
+            auto pp0 = ptr1.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
+            outX = baseX + pp0.X * scale;
+            outW = pw * scale;
+            return outW > 200.0;
+        } catch (...) { return false; }
+    }
+
     static bool MatchMainFrame(const FrameworkElement& frame, double trayWinWidthPx, double scale) {
         try {
             if (!frame) return false;
@@ -669,37 +698,56 @@ static bool g_cleanedBtnCapsOnce = false;
             double targetRightPx = mp->tmLeftPx - 12.0;
             mp->trayLeftScreenPx = static_cast<double>(rcTray.right) - g_trayReservePx;
 
-            // 3. Repeater 左对齐、左边距 8 DIP（不碰外层 TaskbarFrame 和 BackgroundControl）
-            // 注意：这里纠正容器属性时绝不能刷新 g_settleUntilTick！
-            // 系统重排（开关窗口等）可能频繁改回 Margin/HA，若每次都重置 settle 计时器，
-            // 而 worker 每 250ms 跑一次，会导致第 5 步闭环永远等不到 settle 到期而彻底锁死。
-            if (rep.HorizontalAlignment() != HorizontalAlignment::Left) {
-                try { rep.HorizontalAlignment(HorizontalAlignment::Left); } catch (...) {}
+            // 3. 在固定安全区间 [zoneLeftPx, targetRightPx] 内原生居中：
+            //    - 父容器范围 [parentLeftPx, parentRightPx]，通过左右 Margin 把布局剩余空间精确圈成 [zoneLeftPx, targetRightPx]；
+            //    - HorizontalAlignment = Center 后，由 XAML 原生布局器在该剩余空间内居中（按钮少时左右留白对称、不贴左边缘；
+            //      按钮多时装满区间且右边缘严格停在 targetRightPx，数学上不会越过 TM 左侧安全线）；
+            //    - 参数只取决于屏幕几何与 TM 位置（固定不变），值相等时不写，稳态零属性写入，恢复动画完全由系统一次完成。
+            double parentLeftPx = 0.0, parentWPx = 0.0;
+            if (!ParentScreenRectPx(rep, scale, parentLeftPx, parentWPx)) {
+                double fl = 0.0, fw = 0.0;
+                if (ScreenRectPx(frame, scale, fl, fw)) { parentLeftPx = fl; parentWPx = fw; }
+                else { parentLeftPx = static_cast<double>(rcTray.left); parentWPx = static_cast<double>(rcTray.right - rcTray.left); }
+            }
+            double parentRightPx = parentLeftPx + parentWPx;
+
+            // 可用区间左边界取父容器左边缘（不浪费左侧宽度给按钮标签），右边界为 TM 左边缘左侧 12px
+            double zoneLeftPx = parentLeftPx;
+            double availWpx = targetRightPx - zoneLeftPx;
+            if (availWpx < 300.0) {
+                // TM 位置尚未落到合理位置（如刚启动/切屏瞬间），跳过本轮写属性避免错误圈定
+                mp->ok = true;
+                mp->maxBtnRightPx = 0;
+                return;
+            }
+
+            double mLeftPx = zoneLeftPx - parentLeftPx;
+            if (mLeftPx < 0.0) mLeftPx = 0.0;
+            double mRightPx = parentRightPx - targetRightPx;
+            if (mRightPx < 0.0) mRightPx = 0.0;
+
+            float L_dip = static_cast<float>(mLeftPx / scale);
+            float R_dip = static_cast<float>(mRightPx / scale);
+
+            if (rep.HorizontalAlignment() != HorizontalAlignment::Center) {
+                try { rep.HorizontalAlignment(HorizontalAlignment::Center); } catch (...) {}
             }
             Thickness m = rep.Margin();
-            if (std::abs(m.Left - 8.0f) > 0.2f || std::abs(m.Right) > 0.2f) {
-                try { rep.Margin(Thickness{8.0f, m.Top, 0.0f, m.Bottom}); } catch (...) {}
+            if (std::abs(m.Left - L_dip) > 0.4f || std::abs(m.Right - R_dip) > 0.4f) {
+                try { rep.Margin(Thickness{L_dip, m.Top, R_dip, m.Bottom}); } catch (...) {}
             }
 
-            double repLeftPx = 0.0, repW = 0.0;
-            if (!ScreenRectPx(rep, scale, repLeftPx, repW)) repLeftPx = 16.0;
-            if (repLeftPx < rcTray.left - 4 || repLeftPx > rcTray.right) repLeftPx = static_cast<double>(rcTray.left);
-
-            double desiredWAvailPx = targetRightPx - repLeftPx;
-            if (desiredWAvailPx < 300.0) desiredWAvailPx = 300.0;
-            double repMaxWidthDip = (desiredWAvailPx + g_trayReservePx) / scale;
-            if (repMaxWidthDip < 400.0) repMaxWidthDip = 400.0;
-            if (repMaxWidthDip > 2400.0) repMaxWidthDip = 2400.0;
-
+            double repMaxWidthDip = availWpx / scale;
+            if (repMaxWidthDip < 150.0) repMaxWidthDip = 150.0;
             double curRepMaxW = rep.MaxWidth();
-            if (!std::isfinite(curRepMaxW) || std::abs(curRepMaxW - repMaxWidthDip) > 4.0) {
+            if (!std::isfinite(curRepMaxW) || std::abs(curRepMaxW - repMaxWidthDip) > 2.0) {
                 try { rep.MaxWidth(repMaxWidthDip); } catch (...) {}
             }
 
-            // 4. 收集当前在屏可见应用按钮，测最右边缘与是否被压进窄标签档
+            // 4. 收集当前在屏可见应用按钮，测最右边缘
             std::vector<FrameworkElement> allVis, visBtns;
             CollectAppButtons(frame, allVis, 0, true);
-            double maxBtnRight = repLeftPx;
+            double maxBtnRight = zoneLeftPx;
             for (auto& b : allVis) {
                 double sx = 0, sw = 0;
                 if (ScreenRectPx(b, scale, sx, sw) && sw > 10.0 && sx >= rcTray.left - 4 && sx <= rcTray.right + 4) {
@@ -725,15 +773,19 @@ static bool g_cleanedBtnCapsOnce = false;
             }
             g_touchedBtns = touched;
 
-            // 6. 安全越界单向兜底：稳态下绝不改动任何属性（保证原生一次性恢复动画零蠕动），
-            //    但一旦发现按钮实际最右边缘越过 targetRightPx（例如系统重排延迟或外部因素把按钮推过了安全线），
-            //    立即单向收紧 Repeater 的 MaxWidth 把越界部分拉回，直到回到安全线左侧。只收紧、不来回放宽，绝不引起弹跳。
-            if (maxBtnRight > targetRightPx + 4.0) {
+            // 6. 极端异常保险：布局层面（Margin + Center + MaxWidth）已保证容器右边缘不超过 targetRightPx。
+            //    仅在连续 4 轮（约 1 秒）实测按钮视觉右边缘仍越界超过 8px 时才介入收紧一次，
+            //    避免把原生开关窗口滑入/滑出动画中 RenderTransform 的瞬态位移误判为越界而打断动画。
+            static int s_overflowStreak = 0;
+            if (maxBtnRight > targetRightPx + 8.0) s_overflowStreak++;
+            else s_overflowStreak = 0;
+            if (s_overflowStreak >= 4) {
+                s_overflowStreak = 0;
                 double overPx = maxBtnRight - targetRightPx;
                 double curMW2 = rep.MaxWidth();
                 if (!std::isfinite(curMW2) || curMW2 <= 0.0) curMW2 = repMaxWidthDip;
                 double newMW = curMW2 - (overPx / scale) - 2.0;
-                if (newMW < 240.0) newMW = 240.0;
+                if (newMW < 150.0) newMW = 150.0;
                 if (newMW < curMW2 - 0.5) {
                     try { rep.MaxWidth(newMW); } catch (...) {}
                 }
