@@ -31,7 +31,7 @@ static HMODULE g_moduleHandle = nullptr;
 
 static void AppendLog(const std::wstring& text) {
     AcquireSRWLockExclusive(&g_logLock);
-    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v5.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v6.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER size{};
         if (GetFileSizeEx(h, &size) && size.QuadPart == 0) {
@@ -209,6 +209,7 @@ static void DumpTree(const FrameworkElement& el, const FrameworkElement& refEl, 
 struct TaskbarSearchResult {
     std::mutex lock;
     std::vector<InstanceHandle> taskbarFrameHandles;
+    std::vector<InstanceHandle> trayFrameHandles;
     std::vector<InstanceHandle> rootGridHandles;
     std::vector<std::wstring> rootTypeNames;
     std::map<std::wstring, int> taskbarLikeTypeNames;
@@ -235,7 +236,7 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
                 if (typeStr.find(L"Taskbar") != std::wstring::npos || typeStr.find(L"Tray") != std::wstring::npos || nameStr.find(L"RootGrid") != std::wstring::npos) {
                     data->taskbarLikeTypeNames[typeStr] += 1;
                 }
-                if (typeStr == L"Taskbar.TaskbarFrame" && data->taskbarFrameHandles.size() < 4) {
+                if (typeStr == L"SystemTray.SystemTrayFrame" && data->trayFrameHandles.size() < 4) {`n                    data->trayFrameHandles.push_back(element.Handle);`n                }`n                if (typeStr == L"Taskbar.TaskbarFrame" && data->taskbarFrameHandles.size() < 4) {
                     data->taskbarFrameHandles.push_back(element.Handle);
                     SetEvent(data->evtFound);
                 }
@@ -297,24 +298,151 @@ static void DumpHandle(InstanceHandle hHandle, const WalkParam* wp, const std::w
     }
 }
 
-static void __stdcall DoWalk(void* p) {
-    WalkParam* wp = static_cast<WalkParam*>(p);
-    std::vector<InstanceHandle> frames;
-    std::vector<InstanceHandle> grids;
-    {
-        std::lock_guard<std::mutex> lk(wp->data->lock);
-        frames = wp->data->taskbarFrameHandles;
-        grids = wp->data->rootGridHandles;
+static void DescribeOne(const std::wstring& prefix, const FrameworkElement& el, const FrameworkElement& refEl, double scale, RECT trayRect, std::wstring& out) {
+    std::wstring cls = SafeClassName(el);
+    std::wstring name = SafeName(el);
+    std::wstring s = prefix + L"[" + cls + L"] name=\"" + name + L"\"";
+    try {
+        s += L" W=" + std::to_wstring(static_cast<int>(el.ActualWidth() * 10) / 10.0) + L" H=" + std::to_wstring(static_cast<int>(el.ActualHeight() * 10) / 10.0);
+        auto m = el.Margin();
+        s += L" M=(" + std::to_wstring(static_cast<int>(m.Left)) + L"," + std::to_wstring(static_cast<int>(m.Top)) + L"," + std::to_wstring(static_cast<int>(m.Right)) + L"," + std::to_wstring(static_cast<int>(m.Bottom)) + L")";
+        s += L" HAlign=" + std::to_wstring(static_cast<int>(el.HorizontalAlignment()));
+        double mw = el.MaxWidth();
+        if (mw < 1e20) s += L" MaxW=" + std::to_wstring(static_cast<int>(mw));
+        if (el.Visibility() != Visibility::Visible) s += L" Collapsed";
+    } catch (...) {}
+    if (refEl) {
+        try {
+            auto tr = el.TransformToVisual(refEl);
+            auto p0 = tr.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
+            s += L" DIPx=" + std::to_wstring(static_cast<int>(p0.X * 10) / 10.0) + L" DIPy=" + std::to_wstring(static_cast<int>(p0.Y * 10) / 10.0) + L" 屏X=" + std::to_wstring((int)(trayRect.left + p0.X * scale));
+        } catch (...) {}
     }
-    AppendLog(L"[遍历] 收集到 TaskbarFrame 数=" + std::to_wstring(frames.size()) + L" RootGrid数=" + std::to_wstring(grids.size()));
-    for (size_t i = 0; i < frames.size(); ++i) {
-        DumpHandle(frames[i], wp, L"Taskbar.TaskbarFrame #" + std::to_wstring(i + 1));
-    }
-    if (!grids.empty()) {
-        DumpHandle(grids[0], wp, L"RootGrid 单独转储");
+    out += s + L"\n";
+    if (auto grid = el.try_as<Controls::Grid>()) {
+        try {
+            auto cols = grid.ColumnDefinitions();
+            if (cols.Size() > 0) {
+                std::wstring cs = L"    列: ";
+                for (uint32_t c = 0; c < cols.Size() && c < 20; ++c) {
+                    auto cd = cols.GetAt(c);
+                    auto gl = cd.Width();
+                    wchar_t b[80]{};
+                    swprintf_s(b, L"C%u(W=%.1f T=%d Act=%.1f) ", c, gl.Value, (int)gl.GridUnitType, (double)cd.ActualWidth());
+                    cs += b;
+                }
+                out += cs + L"\n";
+            }
+        } catch (...) {}
     }
 }
 
+static void DumpContainerWide(const FrameworkElement& el, const FrameworkElement& refEl, int depth, int maxDepth, int& budget, double scale, RECT trayRect, std::wstring& out) {
+    if (budget <= 0 || !el) return;
+    --budget;
+    std::wstring ind(static_cast<size_t>(depth) * 2, L' ');
+    DescribeOne(ind, el, refEl, scale, trayRect, out);
+    try {
+        int n = Media::VisualTreeHelper::GetChildrenCount(el);
+        int childDumped = 0;
+        for (int i = 0; i < n && budget > 0; ++i) {
+            auto ch = Media::VisualTreeHelper::GetChild(el, i).try_as<FrameworkElement>();
+            if (!ch) continue;
+            // 对按钮只打印前2个和最后2个，避免刷屏；对容器/托盘全打印
+            std::wstring cn = SafeClassName(ch);
+            int total = n;
+            if (cn == L"Taskbar.TaskListButton") {
+                childDumped++;
+                if (total > 5 && childDumped > 2 && childDumped < total - 1) continue;
+            }
+            DumpContainerWide(ch, refEl, depth + 1, maxDepth, budget, scale, trayRect, out);
+        }
+    } catch (...) {}
+}
+
+static void DumpUpChain(FrameworkElement start, const FrameworkElement& refEl, double scale, RECT trayRect, const std::wstring& title) {
+    std::wstring out = L"===== 父链: " + title + L" =====\n";
+    DescribeOne(L"  起点 ", start, refEl, scale, trayRect, out);
+    DependencyObject cur = start.Parent();
+    for (int lv = 1; lv <= 8 && cur; ++lv) {
+        auto fe = cur.try_as<FrameworkElement>();
+        if (!fe) { out += L"  (非FrameworkElement父级，停止)\n"; break; }
+        std::wstring lvTag = L"  父" + std::to_wstring(lv) + L" ";
+        DescribeOne(lvTag, fe, refEl, scale, trayRect, out);
+        // 打印该父级的所有直接子元素
+        try {
+            int n = Media::VisualTreeHelper::GetChildrenCount(fe);
+            out += L"      子元素共 " + std::to_wstring(n) + L" 个:\n";
+            for (int i = 0; i < n && i < 20; ++i) {
+                auto ch = Media::VisualTreeHelper::GetChild(fe, i).try_as<FrameworkElement>();
+                if (ch) DescribeOne(L"        子" + std::to_wstring(i) + L": ", ch, refEl, scale, trayRect, out);
+            }
+        } catch (...) {}
+        cur = fe.Parent();
+    }
+    AppendLog(out);
+}
+
+static void __stdcall DoWalk(void* p) {
+    WalkParam* wp = static_cast<WalkParam*>(p);
+    std::vector<InstanceHandle> frames, trays;
+    {
+        std::lock_guard<std::mutex> lk(wp->data->lock);
+        frames = wp->data->taskbarFrameHandles;
+        trays = wp->data->trayFrameHandles;
+    }
+    AppendLog(L"[v6] frames=" + std::to_wstring(frames.size()) + L" trays=" + std::to_wstring(trays.size()));
+
+    HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    RECT trayRect{0, 0, 0, 0};
+    if (hTaskbar) GetWindowRect(hTaskbar, &trayRect);
+    double scale = hTaskbar ? (GetDpiForWindow(hTaskbar) / 96.0) : 2.0;
+    double fullDipW = (trayRect.right - trayRect.left) / scale;
+
+    FrameworkElement bestFrame = nullptr;
+    double bestW = 0;
+    for (size_t i = 0; i < frames.size(); ++i) {
+        InstanceHandle h = frames[i];
+        try {
+            ::IInspectable* raw = nullptr;
+            if (FAILED(wp->diag->GetIInspectableFromHandle(h, &raw)) || !raw) continue;
+            winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
+            void* abi = nullptr;
+            if (FAILED(ins.get()->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
+            FrameworkElement el{abi, take_ownership_from_abi};
+            double w = el.ActualWidth();
+            AppendLog(L"[v6] Frame #" + std::to_wstring(i) + L" ActualW=" + std::to_wstring(w));
+            if (w > bestW) { bestW = w; bestFrame = el; }
+        } catch (...) {}
+    }
+
+    if (bestFrame) {
+        AppendLog(L"[v6] 选中主任务栏 TaskbarFrame ActualW=" + std::to_wstring(bestW));
+        FrameworkElement rootGrid = nullptr;
+        try {
+            int n = Media::VisualTreeHelper::GetChildrenCount(bestFrame);
+            for (int i = 0; i < n; ++i) {
+                auto ch = Media::VisualTreeHelper::GetChild(bestFrame, i).try_as<FrameworkElement>();
+                if (ch && SafeName(ch) == L"RootGrid") { rootGrid = ch; break; }
+            }
+        } catch (...) {}
+        if (rootGrid) {
+            DumpUpChain(rootGrid, bestFrame, scale, trayRect, L"RootGrid");
+        }
+    }
+
+    for (size_t i = 0; i < trays.size() && i < 3; ++i) {
+        try {
+            ::IInspectable* raw = nullptr;
+            if (FAILED(wp->diag->GetIInspectableFromHandle(trays[i], &raw)) || !raw) continue;
+            winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
+            void* abi = nullptr;
+            if (FAILED(ins.get()->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
+            FrameworkElement el{abi, take_ownership_from_abi};
+            DumpUpChain(el, bestFrame ? bestFrame : el, scale, trayRect, L"SystemTray #" + std::to_wstring(i));
+        } catch (...) {}
+    }
+}
 struct ProbeContext {
     com_ptr<IXamlDiagnostics> diag;
     winrt::com_ptr<Watcher> watcher;
@@ -478,7 +606,7 @@ STDAPI DllCanUnloadNow() {
 }
 
 static std::wstring FixedLogPath() {
-    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v5.txt";
+    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v6.txt";
 }
 static void WriteLogFixed(const std::wstring& s) {
     AcquireSRWLockExclusive(&g_logLock);
