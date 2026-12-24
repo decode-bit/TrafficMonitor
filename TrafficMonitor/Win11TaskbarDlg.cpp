@@ -190,7 +190,7 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
 
         bool hasPlace{ false };
         int target_screen_left = m_avoid_helper.Compute(origin_screen_left, m_window_width,
-            bound_screen_left, bound_screen_right, theApp.m_taskbar_data.auto_avoid_scope, DPI(4),
+            bound_screen_left, bound_screen_right, theApp.m_taskbar_data.auto_avoid_scope, 2,
             cur_screen_left, hasPlace);
 
         if (hasPlace)
