@@ -1,143 +1,111 @@
-﻿#include "stdafx.h"
+﻿﻿#include "stdafx.h"
 #include "Win11TaskbarDlg.h"
 #include "WindowsSettingHelper.h"
 
-BEGIN_MESSAGE_MAP(CWin11TaskbarDlg, CTaskBarDlg)
-    ON_WM_DESTROY()
-END_MESSAGE_MAP()
-
 CWin11TaskbarDlg::~CWin11TaskbarDlg()
 {
-    m_slot_reserve.Release();
-    m_avoid_helper.Stop();
-}
-
-void CWin11TaskbarDlg::OnDestroy()
-{
-    // 窗口销毁（含关闭“显示任务栏窗口”、退出主程序）时立即通知还原任务栏边距
-    m_slot_reserve.Release();
-    CDialogEx::OnDestroy();
-}
-
-// 计算原版首选原位的相对 left（每次都根据给定 width 独立计算，绝不使用上次移动后残留的 m_rect.left）
-int CWin11TaskbarDlg::CalcOriginClientLeft(int width, const CRect& rcNotifyScr) const
-{
-    int notify_scr_x = (rcNotifyScr.Width() > 0) ? rcNotifyScr.left : 0;
-    if (notify_scr_x == 0)
-    {
-        if (m_is_secondary_display)
-            notify_scr_x = m_rcTaskbar.right - DPI(88);
-        else
-            notify_scr_x = m_rcTaskbar.right - DPI(theApp.m_taskbar_data.taskbar_right_space_win11);
-    }
-    int notify_rel = notify_scr_x - m_rcTaskbar.left;
-
-    int client_x{ 0 };
-    if (!theApp.m_taskbar_data.tbar_wnd_on_left || !CWindowsSettingHelper::IsTaskbarCenterAlign())
-    {
-        if (theApp.m_taskbar_data.avoid_overlap_with_widgets && CWindowsSettingHelper::IsTaskbarWidgetsBtnShown() && !CWindowsSettingHelper::IsTaskbarCenterAlign())
-            client_x = notify_rel - width + 2 - DPI(theApp.m_taskbar_data.taskbar_left_space_win11);
-        else
-            client_x = notify_rel - width + 2;
-    }
-    else
-    {
-        if (theApp.m_taskbar_data.tbar_wnd_snap)
-        {
-            client_x = m_rcStart.left - width - 2;
-        }
-        else
-        {
-            if (CWindowsSettingHelper::IsTaskbarWidgetsBtnShown())
-                client_x = 2 + DPI(theApp.m_taskbar_data.taskbar_left_space_win11);
-            else
-                client_x = 2;
-        }
-    }
-
-    client_x += DPI(theApp.m_taskbar_data.window_offset_left);
-    return client_x;
+    m_slotReserve.Release();
 }
 
 void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
 {
-    ::GetWindowRect(m_hTaskbar, m_rcTaskbar);
     ::GetWindowRect(m_hNotify, m_rcNotify);
-    if (m_hStart != nullptr && ::IsWindow(m_hStart))
-        ::GetWindowRect(m_hStart, m_rcStart);
-    else
-        m_rcStart = CRect(m_rcTaskbar.left, m_rcTaskbar.top, m_rcTaskbar.left + 1, m_rcTaskbar.bottom);
-
-    CRect rcNotifyScr{ m_rcNotify };
-
+    ::GetWindowRect(m_hStart, m_rcStart);
     m_rcStart.MoveToXY(m_rcStart.left - m_rcTaskbar.left, m_rcStart.top - m_rcTaskbar.top);
+
+    //设置窗口大小
     m_rect.right = m_rect.left + m_window_width;
     m_rect.bottom = m_rect.top + m_window_height;
-    bool origin_pos_updated = (force_adjust || m_rcNotify.Width() != m_last_notify_width || m_rcStart.left != m_last_start_pos);
-
-    auto applyVerticalClientPos = [&]()
+    if (force_adjust || m_rcNotify.Width() != m_last_notify_width || m_rcStart.left != m_last_start_pos)   //如果最小化窗口的宽度改变了，重新设置任务栏窗口的位置
     {
-        m_rect.MoveToY((m_rcStart.Height() - m_rect.Height()) / 2 + (m_rcTaskbar.Height() - m_rcStart.Height()) + DPI(theApp.m_taskbar_data.window_offset_top));
-        m_rect.right = m_rect.left + m_window_width;
-        m_rect.bottom = m_rect.top + m_window_height;
-    };
-
-    // 严格保持用户配置的完整显示内容：任何情况下都不精简显示项、不自动隐藏
-    if (m_has_effective_item_override)
-    {
-        m_has_effective_item_override = false;
-        CalculateWindowSize();
-    }
-    m_auto_hidden_by_crowd = false;
-
-    // 仅对主任务栏（非副屏任务栏）且水平放置在顶部/底部时，启用系统级原生区域预留
-    HWND hMainTray = ::FindWindow(L"Shell_TrayWnd", nullptr);
-    bool canReserve = theApp.m_taskbar_data.auto_avoid_overlap
-        && IsTasksbarOnTopOrBottom()
-        && m_hTaskbar == hMainTray;
-
-    if (!canReserve)
-    {
-        int unusedSlotLeft = 0;
-        m_slot_reserve.Sync(false, m_window_width, m_hTaskbar, unusedSlotLeft);
-        m_has_last_moved_rect = false;
-        if (origin_pos_updated || force_adjust)
+        m_last_notify_width = m_rcNotify.Width();
+        m_last_start_pos = m_rcStart.left;
+        //任务窗口显示在右侧时，或者Windows11下任务栏左对齐时
+        //（Windows11下，如果任务栏设置为左对齐，即使在“任务栏窗口设置”中设置了任务窗口显示在左边，窗口仍然显示在右边）
+        if (!theApp.m_taskbar_data.tbar_wnd_on_left || !CWindowsSettingHelper::IsTaskbarCenterAlign())
         {
-            m_last_notify_width = m_rcNotify.Width();
-            m_last_start_pos = m_rcStart.left;
-            int origin_client_left = CalcOriginClientLeft(m_window_width, rcNotifyScr);
-            m_rect.MoveToX(origin_client_left);
-            applyVerticalClientPos();
-            MoveWindow(m_rect);
-            m_last_moved_rect = m_rect;
-            m_has_last_moved_rect = true;
+            ////靠近任务栏图标的情况
+            //if (theApp.m_taskbar_data.tbar_wnd_snap && IsTaskbarCloseToIconEnable(theApp.m_taskbar_data.tbar_wnd_on_left))
+            //{
+            //    m_rect.MoveToX(m_rcMin.right + 2);
+            //}
+            ////靠近通知区的情况
+            //else
+            //{
+            //通知区窗口的水平位置
+            int notify_x_pos = m_rcNotify.left;
+            //没有获取到通知区位置的情况
+            if (notify_x_pos == 0)
+            {
+                //Win11副屏没有通知区窗口，这里使用固定的值（88像素的系统时间区域）
+                if (m_is_secondary_display)
+                    notify_x_pos = m_rcTaskbar.Width() - DPI(88);
+                //如果不是副屏，但是仍然没有获取到通知区域的位置，使用配置文件中taskbar_right_space_win11指定的值
+                else
+                    notify_x_pos = m_rcTaskbar.Width() - DPI(theApp.m_taskbar_data.taskbar_right_space_win11);
+            }
+            //如果显示了小组件，并且任务栏靠左显示，则留出小组件的位置
+            if (theApp.m_taskbar_data.avoid_overlap_with_widgets && CWindowsSettingHelper::IsTaskbarWidgetsBtnShown() && !CWindowsSettingHelper::IsTaskbarCenterAlign())
+                m_rect.MoveToX(notify_x_pos - m_rect.Width() + 2 - DPI(theApp.m_taskbar_data.taskbar_left_space_win11));
+            else
+                m_rect.MoveToX(notify_x_pos - m_rect.Width() + 2);
+            //}
         }
-        return;
-    }
+        //任务栏窗口显示在左侧时
+        else
+        {
+            //靠近“开始”按钮
+            if (theApp.m_taskbar_data.tbar_wnd_snap)
+            {
+                m_rect.MoveToX(m_rcStart.left - m_rect.Width() - 2);
+            }
+            //靠近最左侧
+            else
+            {
+                if (CWindowsSettingHelper::IsTaskbarWidgetsBtnShown())
+                    m_rect.MoveToX(2 + DPI(theApp.m_taskbar_data.taskbar_left_space_win11));
+                else
+                    m_rect.MoveToX(2);
+            }
+        }
+        //水平偏移
+        m_rect.MoveToX(m_rect.left + DPI(theApp.m_taskbar_data.window_offset_left));
+        ////确保水平方向不超出屏幕边界
+        //if (m_rect.left < 0)
+        //    m_rect.MoveToX(0);
+        //if (m_rcTaskbar.Width() > m_rect.Width() && m_rect.right > m_rcTaskbar.Width())
+        //    m_rect.MoveToX(m_rcTaskbar.Width() - m_rect.Width());
 
-    int origin_client_left = CalcOriginClientLeft(m_window_width, rcNotifyScr);
-    int origin_screen_left = m_rcTaskbar.left + origin_client_left;
-    int target_screen_left = origin_screen_left;
+        //设置任务栏窗口的垂直位置
+        //注：这里加上(m_rcTaskbar.Height() - rcStart.Height())用于修正Windows11 build 22621版本后触屏设备任务栏窗口位置不正确的问题。
+        //在这种情况下m_rcTaskbar的高度要大于m_rcBar的高度，正常情况下，它们的高度相同
+        //但是当任务栏上没有任何图标时，m_rcBar的高度会变为0，因此使用rcStart代替
+        m_rect.MoveToY((m_rcStart.Height() - m_rect.Height()) / 2 + (m_rcTaskbar.Height() - m_rcStart.Height()) + DPI(theApp.m_taskbar_data.window_offset_top));
+        ////确保垂直方向不超出屏幕边界
+        //if (m_rect.top < 0)
+        //    m_rect.MoveToY(0);
+        //if (m_rcTaskbar.Height() > m_rect.Height() && m_rect.bottom > m_rcTaskbar.Height())
+        //    m_rect.MoveToY(m_rcTaskbar.Height() - m_rect.Height());
 
-    int slotLeftScreen = 0;
-    bool slotReady = m_slot_reserve.Sync(true, m_window_width, m_hTaskbar, slotLeftScreen);
-    if (slotReady)
-    {
-        // 预留槽位已由 explorer 内的 XAML 模块锁定，窗口精确固定在槽内，两侧各留 4px 安全间距
-        target_screen_left = slotLeftScreen;
-    }
-
-    m_rect.MoveToX(target_screen_left - m_rcTaskbar.left);
-    applyVerticalClientPos();
-
-    if (force_adjust || origin_pos_updated || !m_has_last_moved_rect
-        || m_last_moved_rect.left != m_rect.left || m_last_moved_rect.Width() != m_rect.Width()
-        || m_last_moved_rect.top != m_rect.top || m_last_moved_rect.Height() != m_rect.Height())
-    {
         MoveWindow(m_rect);
-        m_last_moved_rect = m_rect;
-        m_has_last_moved_rect = true;
     }
+
+    // 原生槽位预留：TM 窗口仍按原版紧贴通知区左侧摆放，只通知模块把任务栏按钮排布右边界收在窗口左侧，
+    // 不修改系统任务栏合并设置、不精简也不隐藏本窗口内容。config.ini [config] win11_slot_reserve=0 可关闭。
+    static ULONGLONG s_cfgReadTick = 0;
+    static bool s_cfgEnable = true;
+    ULONGLONG nowTick = ::GetTickCount64();
+    if (nowTick - s_cfgReadTick > 2000 || s_cfgReadTick == 0)
+    {
+        s_cfgReadTick = nowTick;
+        wchar_t iniPath[MAX_PATH] = {};
+        ::GetModuleFileNameW(nullptr, iniPath, MAX_PATH);
+        wchar_t* slash = wcsrchr(iniPath, L'\\');
+        if (slash) wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - iniPath), L"config.ini");
+        s_cfgEnable = (::GetPrivateProfileIntW(L"config", L"win11_slot_reserve", 1, iniPath) != 0);
+    }
+    bool onLeftMode = theApp.m_taskbar_data.tbar_wnd_on_left && CWindowsSettingHelper::IsTaskbarCenterAlign();
+    m_slotReserve.Sync(s_cfgEnable && !onLeftMode, m_hWnd, m_hTaskbar);
 }
 
 void CWin11TaskbarDlg::InitTaskbarWnd()

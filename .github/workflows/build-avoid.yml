@@ -190,31 +190,29 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           $tag = "v1.86-avoid"
-          $notes = @"
-          TrafficMonitor V1.86 Fork（Windows 11 任务栏固定区域预留版 —— 完整显示、不精简、不隐藏、零重叠）
+                    $notes = @"
+          TrafficMonitor V1.86 Fork（Windows 11 任务栏原生固定槽位版：完整显示、零重叠、背景完好）
 
-          核心方案（彻底解决“启用显示任务栏窗口后与其他按钮重叠”）：
-          1. 不再去找按钮缝隙避让，也不再压缩/精简 TrafficMonitor 显示内容，绝不自动隐藏，也不修改系统“任务栏按钮合并”设置。
-          2. 新增随主程序同目录分发的轻量模块 TMTaskbarReserve.dll：在 Windows 11 任务栏 XAML 布局层给按钮排布区设置右边距，从布局源头让按钮区固定让出紧贴系统托盘左侧的一块独立区域。
-          3. 窗口尺寸即预留宽度：你完整配置需要多宽（例如 423px），就原生让出多宽（两侧各留 4px 安全间距），窗口始终稳稳放在这条专属区域内，与其他任务栏按钮天然零重叠。
-          4. 按钮排布随任务栏空间自动适配：可用宽度收窄时，Win11 原生任务栏按钮会自动收紧文字标签以尽量全部保留在可见区域。
-          5. 全自动挂载与还原：TrafficMonitor 启动（且开启“自动避让”）时自动注入生效；取消勾选“自动避让”、关闭“显示任务栏窗口”或退出程序时自动还原任务栏宽度；即使 TrafficMonitor 被强制结束或崩溃，模块也会在 6 秒内自动还原，不留空白。
+          本方案专门解决原版「显示任务栏窗口」后压在其他任务栏按钮上的问题，同时保留任务栏全部原生观感：
+
+          1. TrafficMonitor 完整显示：保持你配置的完整内容和宽度（如默认两行四项约 423px），不精简、不隐藏，也不修改 Windows 的「任务栏按钮合并」设置。
+          2. 与其他任务栏按钮零重叠：由随包模块 TMTaskbarReserve.dll 在按钮排布源头留出紧贴系统托盘左侧的固定槽位，TrafficMonitor 仍按原版紧贴通知区左侧摆放，稳稳待在自己的专属区域内。
+          3. 任务栏磨砂背景完整无断层：不裁剪外层任务栏容器宽度，只调整内部按钮列表容器的排布上限，全宽磨砂背景连续一体。
+          4. 按钮保持宽松全词标签、紧凑左排：应用按钮通过温和宽度上限与死区闭环保持在原生宽松标签档（如 Steam、QQ、WorkBuddy、Clash Traffic 等完整显示全名），超长网页标题以省略号收尾；按钮群从左到右紧凑排布，中间不撑出空洞，也不会越过 TrafficMonitor 左边界。
+          5. 全自动挂载与安全还原：开启「显示任务栏窗口」后自动生效；关闭「显示任务栏窗口」、退出程序或被强制结束（约 2 秒内），任务栏按钮排布都会自动恢复原版，不留空白或偏移。
+          6. 可选配置开关：默认开启。如需恢复完全原版摆放，可在 config.ini 的 [config] 下添加 win11_slot_reserve = 0 并重启程序。
 
           使用说明：
-          - Standard 版含温度监控接口（与本机原版一致），Lite 版不含温度接口。请务必整包解压，保证 TMTaskbarReserve.dll 与 TrafficMonitor.exe 在同一目录！
-          - 开关沿用：选项设置 - 任务栏 - Win11任务栏设置 - “自动避让任务栏图标和其他程序窗口”（默认开启）。关闭该开关即完全回到原版摆放方式并立即释放预留区域。
-
-          - Standard 版：含温度监控接口。
-          - Lite 版：精简版（不带温度接口）。
-
-          源码基线：zhongyang219/TrafficMonitor master (930f175)。
+          - Standard 版含温度监控接口（推荐），Lite 版不含温度接口。请务必整包解压，保证 TMTaskbarReserve.dll 与 TrafficMonitor.exe 在同一目录！
+          - 在 Windows 11 任务栏设置中打开「显示任务栏窗口」即可看到效果（需确保任务栏窗口位于右侧靠近通知区，这是原版默认位置）。
+          - 源码基线：zhongyang219/TrafficMonitor 官方原版（commit 930f175），仅新增原生槽位预留模块，未改动任何原版显示与避让代码。
           "@
           $existing = $null
           try { $existing = gh release view $tag --json tagName 2>$null } catch {}
           if (-not $existing) {
-            gh release create $tag --target $env:GITHUB_SHA --title "V1.86 Win11 任务栏固定区域预留版（完整显示零重叠）" --notes $notes --latest=false
+            gh release create $tag --target $env:GITHUB_SHA --title "V1.86 Win11 任务栏原生固定槽位版（完整显示·零重叠·背景完好）" --notes $notes --latest=false
           } else {
-            gh release edit $tag --title "V1.86 Win11 任务栏固定区域预留版（完整显示零重叠）" --notes $notes --target $env:GITHUB_SHA
+            gh release edit $tag --title "V1.86 Win11 任务栏原生固定槽位版（完整显示·零重叠·背景完好）" --notes $notes --target $env:GITHUB_SHA
           }
           $zips = Get-ChildItem "dist\*.zip"
           foreach ($z in $zips) {

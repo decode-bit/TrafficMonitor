@@ -23,8 +23,6 @@ private:
     CSpinEdit m_window_offset_top_edit;
     CSpinEdit m_window_offset_left_edit;
     CSpinEdit m_widgets_width_edit;
-    CComboBox m_avoid_scope_combo;
-    void UpdateAvoidScopeEnabled();
 
 protected:
     virtual void DoDataExchange(CDataExchange* pDX);    // DDX/DDV 支持
@@ -38,5 +36,4 @@ public:
     virtual BOOL OnInitDialog();
     virtual void OnOK();
     afx_msg void OnBnClickedRestoreDefaultButton();
-    afx_msg void OnBnClickedAutoAvoidOverlap();
 };

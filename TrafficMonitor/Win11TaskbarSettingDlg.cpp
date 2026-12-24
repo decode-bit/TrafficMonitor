@@ -30,7 +30,6 @@ void CWin11TaskbarSettingDlg::DoDataExchange(CDataExchange* pDX)
     DDX_Control(pDX, IDC_WINDOW_OFFSET_LEFT_EDIT, m_window_offset_left_edit);
     CBaseDialog::DoDataExchange(pDX);
     DDX_Control(pDX, IDC_WIDTET_WIDTH_EDIT, m_widgets_width_edit);
-    DDX_Control(pDX, IDC_AVOID_SCOPE_COMBO, m_avoid_scope_combo);
 }
 
 CString CWin11TaskbarSettingDlg::GetDialogName() const
@@ -67,7 +66,6 @@ void CWin11TaskbarSettingDlg::EnableDlgCtrl(UINT id, bool enable)
 
 BEGIN_MESSAGE_MAP(CWin11TaskbarSettingDlg, CBaseDialog)
     ON_BN_CLICKED(IDC_RESTORE_DEFAULT_BUTTON, &CWin11TaskbarSettingDlg::OnBnClickedRestoreDefaultButton)
-    ON_BN_CLICKED(IDC_AUTO_AVOID_OVERLAP_CHECK, &CWin11TaskbarSettingDlg::OnBnClickedAutoAvoidOverlap)
 END_MESSAGE_MAP()
 
 
@@ -91,20 +89,6 @@ BOOL CWin11TaskbarSettingDlg::OnInitDialog()
     m_widgets_width_edit.SetValue(m_data.taskbar_left_space_win11);
     //m_widgets_width_edit.EnableWindow(CWindowsSettingHelper::IsTaskbarWidgetsBtnShown());
 
-    // 禁用窗口尺寸记忆，防止旧版本记住的窗口高度遮挡新增控件
-    SetRememberDlgSize(false);
-
-    CheckDlgButton(IDC_AUTO_AVOID_OVERLAP_CHECK, m_data.auto_avoid_overlap);
-    m_avoid_scope_combo.ResetContent();
-    m_avoid_scope_combo.AddString(theApp.m_str_table.LoadText(L"TXT_AVOID_SCOPE_AUTO").c_str());
-    m_avoid_scope_combo.AddString(theApp.m_str_table.LoadText(L"TXT_AVOID_SCOPE_LEFT").c_str());
-    m_avoid_scope_combo.AddString(theApp.m_str_table.LoadText(L"TXT_AVOID_SCOPE_RIGHT").c_str());
-    if (m_data.auto_avoid_scope < 0 || m_data.auto_avoid_scope > 2)
-        m_data.auto_avoid_scope = 0;
-    m_avoid_scope_combo.SetCurSel(m_data.auto_avoid_scope);
-
-    UpdateAvoidScopeEnabled();
-
     return TRUE;  // return TRUE unless you set the focus to a control
     // 异常: OCX 属性页应返回 FALSE
 }
@@ -127,10 +111,6 @@ void CWin11TaskbarSettingDlg::OnOK()
     if (m_data.taskbar_left_space_win11 > 300)
         m_data.taskbar_left_space_win11 = 300;
 
-    m_data.auto_avoid_overlap = (IsDlgButtonChecked(IDC_AUTO_AVOID_OVERLAP_CHECK) != 0);
-    int sel = m_avoid_scope_combo.GetCurSel();
-    m_data.auto_avoid_scope = (sel >= 0 && sel <= 2) ? sel : 0;
-
     CBaseDialog::OnOK();
 }
 
@@ -140,19 +120,4 @@ void CWin11TaskbarSettingDlg::OnBnClickedRestoreDefaultButton()
     m_window_offset_top_edit.SetValue(0);
     m_window_offset_left_edit.SetValue(0);
     m_widgets_width_edit.SetValue(160);
-    CheckDlgButton(IDC_AUTO_AVOID_OVERLAP_CHECK, 1);
-    m_avoid_scope_combo.SetCurSel(0);
-    UpdateAvoidScopeEnabled();
-}
-
-void CWin11TaskbarSettingDlg::UpdateAvoidScopeEnabled()
-{
-    BOOL enable = (IsDlgButtonChecked(IDC_AUTO_AVOID_OVERLAP_CHECK) != 0);
-    EnableDlgCtrl(IDC_AVOID_SCOPE_STATIC, enable != 0);
-    EnableDlgCtrl(IDC_AVOID_SCOPE_COMBO, enable != 0);
-}
-
-void CWin11TaskbarSettingDlg::OnBnClickedAutoAvoidOverlap()
-{
-    UpdateAvoidScopeEnabled();
 }

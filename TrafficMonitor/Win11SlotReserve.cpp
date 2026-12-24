@@ -12,8 +12,8 @@ namespace {
         volatile LONG dllStatus;
         volatile LONG slotLeftScreen;
         volatile LONG slotTrayLeft;
-        volatile LONG reserved0;
-        volatile LONG reserved1;
+        volatile LONG tmLeftPx;
+        volatile LONG tmTopPx;
 
         volatile LONG tmPid;
         volatile LONG enabled;
@@ -23,9 +23,8 @@ namespace {
 #pragma pack(pop)
 
     const LONG TM_SHARED_MAGIC_LOCAL = 0x54524D53;
-    const LONG TM_SHARED_VERSION_LOCAL = 1;
-    std::atomic<long> g_injectingFlag{0};   // 文件级注入中标志：后台线程不持有 this，彻底避免窗口先析构导致的悬垂指针
-
+    const LONG TM_SHARED_VERSION_LOCAL = 2;
+    std::atomic<long> g_injectingFlag{0};
 }
 
 CWin11SlotReserve::~CWin11SlotReserve()
@@ -50,7 +49,7 @@ bool CWin11SlotReserve::EnsureSharedMem()
 
     DWORD sid = 0;
     ::ProcessIdToSessionId(::GetCurrentProcessId(), &sid);
-    std::wstring name = L"Local\\TMReserveShared_v1_S" + std::to_wstring(sid);
+    std::wstring name = L"Local\\TMReserveShared_v2_S" + std::to_wstring(sid);
 
     HANDLE hMap = ::CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TMReserveSharedLocal), name.c_str());
     if (!hMap)
@@ -63,13 +62,7 @@ bool CWin11SlotReserve::EnsureSharedMem()
         return false;
     }
 
-    if (::GetLastError() != ERROR_ALREADY_EXISTS)
-    {
-        ::ZeroMemory(p, sizeof(TMReserveSharedLocal));
-        InterlockedExchange(&p->version, TM_SHARED_VERSION_LOCAL);
-        InterlockedExchange(&p->magic, TM_SHARED_MAGIC_LOCAL);
-    }
-    else if (p->magic != TM_SHARED_MAGIC_LOCAL || p->version != TM_SHARED_VERSION_LOCAL)
+    if (::GetLastError() != ERROR_ALREADY_EXISTS || p->magic != TM_SHARED_MAGIC_LOCAL || p->version != TM_SHARED_VERSION_LOCAL)
     {
         ::ZeroMemory(p, sizeof(TMReserveSharedLocal));
         InterlockedExchange(&p->version, TM_SHARED_VERSION_LOCAL);
@@ -99,7 +92,6 @@ bool CWin11SlotReserve::CheckDllAliveAndMaybeInject(DWORD trayPid)
     if (alive)
         return true;
 
-    // 检查同目录下是否有 TMTaskbarReserve.dll，没有则不注入（如用户只替换了 exe）
     wchar_t exePath[MAX_PATH] = {};
     ::GetModuleFileNameW(nullptr, exePath, MAX_PATH);
     std::wstring dllPath = exePath;
@@ -118,7 +110,6 @@ bool CWin11SlotReserve::CheckDllAliveAndMaybeInject(DWORD trayPid)
         if (!g_injectingFlag.compare_exchange_strong(expected, 1))
             return false;
         m_lastInjectTick = now;
-        // 异步执行注入，绝不阻塞 UI 线程
         struct Param { std::wstring path; DWORD pid; };
         auto* p = new Param{ dllPath, trayPid };
         HANDLE hJob = ::CreateThread(nullptr, 0, [](LPVOID raw) -> DWORD {
@@ -159,34 +150,35 @@ bool CWin11SlotReserve::CheckDllAliveAndMaybeInject(DWORD trayPid)
     return false;
 }
 
-bool CWin11SlotReserve::Sync(bool enable, int windowWidthPx, HWND hTaskbar, int& outSlotLeftScreen)
+void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell)
 {
-    if (!enable || !hTaskbar || windowWidthPx <= 0)
+    if (!enable || !hwndTmWnd || !::IsWindow(hwndTmWnd) || !hTaskbarShell)
     {
         if (m_wasEnabled)
-        {
-            if (m_pView)
-            {
-                auto* sh = reinterpret_cast<TMReserveSharedLocal*>(m_pView);
-                InterlockedExchange(&sh->enabled, 0);
-                InterlockedIncrement(&sh->tmHeartbeat);
-            }
-            m_wasEnabled = false;
-        }
-        return false;
+            Release();
+        return;
     }
 
+    RECT rcWnd{};
+    if (!::GetWindowRect(hwndTmWnd, &rcWnd))
+        return;
+    int w = rcWnd.right - rcWnd.left;
+    if (w < 40 || w > 3000)
+        return;
+
     if (!EnsureSharedMem())
-        return false;
+        return;
 
     auto* sh = reinterpret_cast<TMReserveSharedLocal*>(m_pView);
     DWORD trayPid = 0;
-    ::GetWindowThreadProcessId(hTaskbar, &trayPid);
+    ::GetWindowThreadProcessId(hTaskbarShell, &trayPid);
 
     InterlockedExchange(&sh->tmPid, static_cast<LONG>(::GetCurrentProcessId()));
-    InterlockedExchange(&sh->reserveWidthPx, static_cast<LONG>(windowWidthPx));
+    InterlockedExchange(&sh->reserveWidthPx, static_cast<LONG>(w));
+    InterlockedExchange(&sh->tmLeftPx, static_cast<LONG>(rcWnd.left));
+    InterlockedExchange(&sh->tmTopPx, static_cast<LONG>(rcWnd.top));
     ULONGLONG now = ::GetTickCount64();
-    if (now - m_lastHbWriteTick >= 300 || m_lastHbWriteTick == 0)
+    if (now - m_lastHbWriteTick >= 250 || m_lastHbWriteTick == 0)
     {
         m_lastHbWriteTick = now;
         InterlockedIncrement(&sh->tmHeartbeat);
@@ -194,20 +186,7 @@ bool CWin11SlotReserve::Sync(bool enable, int windowWidthPx, HWND hTaskbar, int&
     InterlockedExchange(&sh->enabled, 1);
     m_wasEnabled = true;
 
-    bool dllAlive = CheckDllAliveAndMaybeInject(trayPid);
-    LONG st = InterlockedCompareExchange(&sh->dllStatus, 0, 0);
-    LONG expPid = InterlockedCompareExchange(&sh->explorerPid, 0, 0);
-
-    if (dllAlive && expPid == static_cast<LONG>(trayPid) && st == 2)
-    {
-        LONG slotL = InterlockedCompareExchange(&sh->slotLeftScreen, 0, 0);
-        if (slotL > 0)
-        {
-            outSlotLeftScreen = static_cast<int>(slotL);
-            return true;
-        }
-    }
-    return false;
+    CheckDllAliveAndMaybeInject(trayPid);
 }
 
 void CWin11SlotReserve::Release()
@@ -222,8 +201,8 @@ void CWin11SlotReserve::Release()
     InterlockedExchange(&sh->enabled, 0);
     InterlockedIncrement(&sh->tmHeartbeat);
 
-    // 最多等待 1.2 秒确认 explorer 内模块已还原 Margin，保证退出/关开关后任务栏立刻恢复满宽
-    for (int i = 0; i < 24; ++i)
+    // 最多等待 1.5 秒确认 explorer 内模块已还原排布属性
+    for (int i = 0; i < 30; ++i)
     {
         LONG st = InterlockedCompareExchange(&sh->dllStatus, 0, 0);
         if (st == 3)
