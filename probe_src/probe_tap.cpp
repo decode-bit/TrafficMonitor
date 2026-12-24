@@ -31,7 +31,7 @@ static HMODULE g_moduleHandle = nullptr;
 
 static void AppendLog(const std::wstring& text) {
     AcquireSRWLockExclusive(&g_logLock);
-    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v6.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v7.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER size{};
         if (GetFileSizeEx(h, &size) && size.QuadPart == 0) {
@@ -386,65 +386,156 @@ static void DumpUpChain(FrameworkElement start, const FrameworkElement& refEl, d
     AppendLog(out);
 }
 
+std::shared_ptr<FrameworkElement> g_expFrame = nullptr;
+struct ExperimentState {
+    std::shared_ptr<FrameworkElement> targetFrame;
+    Thickness oldMargin{};
+    bool applied = false;
+};
+
+static void LogButtonsRange(const std::wstring& tag, const FrameworkElement& frame, const FrameworkElement& refEl, double scale, RECT trayRect) {
+    try {
+        std::wstring s = L"[" + tag + L"] TaskbarFrame ActualW=" + std::to_wstring(frame.ActualWidth()) + L" Margin.R=" + std::to_wstring(frame.Margin().Right);
+        auto repeater = Media::VisualTreeHelper::GetChild(Media::VisualTreeHelper::GetChild(frame, 0).try_as<FrameworkElement>(), 1); // RootGrid->child1 = TaskbarFrameRepeater
+        FrameworkElement repEl = nullptr;
+        int nc0 = Media::VisualTreeHelper::GetChildrenCount(frame);
+        for (int i = 0; i < nc0; ++i) {
+            auto ch = Media::VisualTreeHelper::GetChild(frame, i).try_as<FrameworkElement>();
+            if (ch && SafeName(ch) == L"RootGrid") {
+                int nr = Media::VisualTreeHelper::GetChildrenCount(ch);
+                for (int j = 0; j < nr; ++j) {
+                    auto rc = Media::VisualTreeHelper::GetChild(ch, j).try_as<FrameworkElement>();
+                    if (rc && SafeName(rc) == L"TaskbarFrameRepeater") { repEl = rc; break; }
+                }
+            }
+        }
+        if (repEl) {
+            s += L" | Repeater ActualW=" + std::to_wstring(repEl.ActualWidth());
+            int nb = Media::VisualTreeHelper::GetChildrenCount(repEl);
+            int maxR = 0, minL = 999999;
+            s += L" | 按钮数=" + std::to_wstring(nb) + L" 各按钮(左~右):";
+            for (int i = 0; i < nb; ++i) {
+                auto b = Media::VisualTreeHelper::GetChild(repEl, i).try_as<FrameworkElement>();
+                if (!b) continue;
+                try {
+                    auto tr = b.TransformToVisual(refEl);
+                    auto p0 = tr.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
+                    int bl = (int)(trayRect.left + p0.X * scale);
+                    int br = (int)(bl + b.ActualWidth() * scale);
+                    if (bl < minL) minL = bl;
+                    if (br > maxR) maxR = br;
+                    s += L" " + std::to_wstring(bl) + L"~" + std::to_wstring(br);
+                } catch (...) {}
+            }
+            s += L" | 按钮最左=" + std::to_wstring(minL) + L" 按钮最右=" + std::to_wstring(maxR);
+        }
+        AppendLog(s);
+    } catch (...) {
+        AppendLog(L"LogButtonsRange 异常");
+    }
+}
+
+static void __stdcall ApplyReserveStep1(void* p) {
+    auto* st = static_cast<ExperimentState*>(p);
+    HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    RECT trayRect{0, 0, 0, 0}; if (hTaskbar) GetWindowRect(hTaskbar, &trayRect);
+    double scale = hTaskbar ? (GetDpiForWindow(hTaskbar) / 96.0) : 2.0;
+
+    LogButtonsRange(L"修改前", *st->targetFrame, *st->targetFrame, scale, trayRect);
+    Thickness om = (*st->targetFrame).Margin();
+    st->oldMargin = om;
+    // 托盘宽 DIP（443.5）+ 预留 211.5 DIP（423px / 2）= 655.0 DIP
+    double reserveDip = 423.0 / scale;
+    double trayDip = (2953.0 - trayRect.left) / scale; // 系统托盘左边缘相对任务栏左边的 DIP
+    double rightMargin = trayDip + reserveDip;
+    Thickness nm{om.Left, om.Top, (float)rightMargin, om.Bottom};
+    (*st->targetFrame).Margin(nm);
+    st->applied = true;
+    AppendLog(L"[v7] 已设置 Margin.Right = " + std::to_wstring(rightMargin) + L" DIP (托盘右缘占位 + 423px 预留)");
+}
+
+static void __stdcall CheckReserveStep2(void* p) {
+    auto* st = static_cast<ExperimentState*>(p);
+    HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    RECT trayRect{0, 0, 0, 0}; if (hTaskbar) GetWindowRect(hTaskbar, &trayRect);
+    double scale = hTaskbar ? (GetDpiForWindow(hTaskbar) / 96.0) : 2.0;
+    LogButtonsRange(L"修改后2.5s", *st->targetFrame, *st->targetFrame, scale, trayRect);
+}
+
+static void __stdcall RestoreReserveStep3(void* p) {
+    auto* st = static_cast<ExperimentState*>(p);
+    if (st->applied) {
+        (*st->targetFrame).Margin(st->oldMargin);
+        st->applied = false;
+        AppendLog(L"[v7] 已自动恢复原始 Margin.Right = " + std::to_wstring(st->oldMargin.Right));
+    }
+}
+
 static void __stdcall DoWalk(void* p) {
     WalkParam* wp = static_cast<WalkParam*>(p);
-    std::vector<InstanceHandle> frames, trays;
+    std::vector<InstanceHandle> trays;
     {
         std::lock_guard<std::mutex> lk(wp->data->lock);
-        frames = wp->data->taskbarFrameHandles;
         trays = wp->data->trayFrameHandles;
     }
-    AppendLog(L"[v6] frames=" + std::to_wstring(frames.size()) + L" trays=" + std::to_wstring(trays.size()));
-
-    HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-    RECT trayRect{0, 0, 0, 0};
-    if (hTaskbar) GetWindowRect(hTaskbar, &trayRect);
-    double scale = hTaskbar ? (GetDpiForWindow(hTaskbar) / 96.0) : 2.0;
-    double fullDipW = (trayRect.right - trayRect.left) / scale;
-
-    FrameworkElement bestFrame = nullptr;
-    double bestW = 0;
-    for (size_t i = 0; i < frames.size(); ++i) {
-        InstanceHandle h = frames[i];
-        try {
-            ::IInspectable* raw = nullptr;
-            if (FAILED(wp->diag->GetIInspectableFromHandle(h, &raw)) || !raw) continue;
-            winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
-            void* abi = nullptr;
-            if (FAILED(ins.get()->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
-            FrameworkElement el{abi, take_ownership_from_abi};
-            double w = el.ActualWidth();
-            AppendLog(L"[v6] Frame #" + std::to_wstring(i) + L" ActualW=" + std::to_wstring(w));
-            if (w > bestW) { bestW = w; bestFrame = el; }
-        } catch (...) {}
-    }
-
-    if (bestFrame) {
-        AppendLog(L"[v6] 选中主任务栏 TaskbarFrame ActualW=" + std::to_wstring(bestW));
-        FrameworkElement rootGrid = nullptr;
-        try {
-            int n = Media::VisualTreeHelper::GetChildrenCount(bestFrame);
-            for (int i = 0; i < n; ++i) {
-                auto ch = Media::VisualTreeHelper::GetChild(bestFrame, i).try_as<FrameworkElement>();
-                if (ch && SafeName(ch) == L"RootGrid") { rootGrid = ch; break; }
-            }
-        } catch (...) {}
-        if (rootGrid) {
-            DumpUpChain(rootGrid, bestFrame, scale, trayRect, L"RootGrid");
-        }
-    }
-
-    for (size_t i = 0; i < trays.size() && i < 3; ++i) {
+    // 找主任务栏的 SystemTray（父Grid宽度接近任务栏全宽的）
+    FrameworkElement mainTray = nullptr;
+    for (size_t i = 0; i < trays.size(); ++i) {
         try {
             ::IInspectable* raw = nullptr;
             if (FAILED(wp->diag->GetIInspectableFromHandle(trays[i], &raw)) || !raw) continue;
             winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
             void* abi = nullptr;
             if (FAILED(ins.get()->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
-            FrameworkElement el{abi, take_ownership_from_abi};
-            DumpUpChain(el, bestFrame ? bestFrame : el, scale, trayRect, L"SystemTray #" + std::to_wstring(i));
+            FrameworkElement tray{abi, take_ownership_from_abi};
+            auto pGridObj = tray.Parent();
+            auto pGrid = pGridObj ? pGridObj.try_as<Controls::Grid>() : Controls::Grid{nullptr};
+            if (!pGrid) continue;
+            AppendLog(L"[v7] Tray #" + std::to_wstring(i) + L" W=" + std::to_wstring(tray.ActualWidth()) + L" ParentGridW=" + std::to_wstring(pGrid.ActualWidth()));
+            if (pGrid.ActualWidth() > 1800) { // 1920 DIP 主任务栏（区别于1080副容器）
+                // 找它的兄弟 Taskbar.TaskbarFrame（父Grid的子0）
+                int nc = Media::VisualTreeHelper::GetChildrenCount(pGrid);
+                for (int c = 0; c < nc; ++c) {
+                    auto ch = Media::VisualTreeHelper::GetChild(pGrid, c).try_as<FrameworkElement>();
+                    if (ch && SafeClassName(ch) == L"Taskbar.TaskbarFrame") {
+                        HWND hTb = FindWindowW(L"Shell_TrayWnd", nullptr);
+                        RECT r{}; if (hTb) GetWindowRect(hTb, &r);
+                        double sc = hTb ? GetDpiForWindow(hTb)/96.0 : 2.0;
+                        auto tr = ch.TransformToVisual(pGrid);
+                        auto p0 = tr.TransformPoint(winrt::Windows::Foundation::Point{0,0});
+                        if (pGrid.ActualWidth() * sc > 3500 && p0.Y >= 0) {
+                            // 确保这个 Frame 在屏幕可见任务栏上（W=1920且高度48）
+                            if (ch.ActualWidth() > 1800 && ch.ActualHeight() > 40) {
+                                mainTray = tray;
+                                // 把 Frame 指针存进全局供实验用
+                                // 这里存一份独立副本
+                                extern std::shared_ptr<FrameworkElement> g_expFrame;
+                                g_expFrame = std::make_shared<FrameworkElement>(ch);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (mainTray) break;
         } catch (...) {}
     }
+    extern std::shared_ptr<FrameworkElement> g_expFrame;
+    if (!g_expFrame) { AppendLog(L"[v7] 未找到主任务栏 Frame"); return; }
+
+    auto* st = new ExperimentState();
+    st->targetFrame = g_expFrame;
+    HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
+    RunFromWindowThread(hTaskbar, ApplyReserveStep1, st, 10000);
+    Sleep(2500);
+    RunFromWindowThread(hTaskbar, CheckReserveStep2, st, 10000);
+    AppendLog(L"[v7] 进入25秒保持期，外部可测量与截图...");
+    Sleep(25000);
+    RunFromWindowThread(hTaskbar, CheckReserveStep2, st, 10000);
+    RunFromWindowThread(hTaskbar, RestoreReserveStep3, st, 10000);
+    Sleep(500);
+    RunFromWindowThread(hTaskbar, RestoreReserveStep3, st, 10000);
+    AppendLog(L"V7_EXPERIMENT_ALL_DONE");
 }
 struct ProbeContext {
     com_ptr<IXamlDiagnostics> diag;
@@ -609,7 +700,7 @@ STDAPI DllCanUnloadNow() {
 }
 
 static std::wstring FixedLogPath() {
-    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v6.txt";
+    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v7.txt";
 }
 static void WriteLogFixed(const std::wstring& s) {
     AcquireSRWLockExclusive(&g_logLock);
