@@ -31,7 +31,7 @@ static HMODULE g_moduleHandle = nullptr;
 
 static void AppendLog(const std::wstring& text) {
     AcquireSRWLockExclusive(&g_logLock);
-    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v7.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(L"C:\\Users\\Public\\Documents\\tm_probe_result_v8.txt", FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER size{};
         if (GetFileSizeEx(h, &size) && size.QuadPart == 0) {
@@ -472,14 +472,13 @@ static void __stdcall RestoreReserveStep3(void* p) {
 }
 
 static void __stdcall DoWalk(void* p) {
+    // 仅做查找主任务栏 Frame 的快速只读定位（瞬间返回，不 Sleep）
     WalkParam* wp = static_cast<WalkParam*>(p);
     std::vector<InstanceHandle> trays;
     {
         std::lock_guard<std::mutex> lk(wp->data->lock);
         trays = wp->data->trayFrameHandles;
     }
-    // 找主任务栏的 SystemTray（父Grid宽度接近任务栏全宽的）
-    FrameworkElement mainTray = nullptr;
     for (size_t i = 0; i < trays.size(); ++i) {
         try {
             ::IInspectable* raw = nullptr;
@@ -490,52 +489,49 @@ static void __stdcall DoWalk(void* p) {
             FrameworkElement tray{abi, take_ownership_from_abi};
             auto pGridObj = tray.Parent();
             auto pGrid = pGridObj ? pGridObj.try_as<Controls::Grid>() : Controls::Grid{nullptr};
-            if (!pGrid) continue;
-            AppendLog(L"[v7] Tray #" + std::to_wstring(i) + L" W=" + std::to_wstring(tray.ActualWidth()) + L" ParentGridW=" + std::to_wstring(pGrid.ActualWidth()));
-            if (pGrid.ActualWidth() > 1800) { // 1920 DIP 主任务栏（区别于1080副容器）
-                // 找它的兄弟 Taskbar.TaskbarFrame（父Grid的子0）
-                int nc = Media::VisualTreeHelper::GetChildrenCount(pGrid);
-                for (int c = 0; c < nc; ++c) {
-                    auto ch = Media::VisualTreeHelper::GetChild(pGrid, c).try_as<FrameworkElement>();
-                    if (ch && SafeClassName(ch) == L"Taskbar.TaskbarFrame") {
-                        HWND hTb = FindWindowW(L"Shell_TrayWnd", nullptr);
-                        RECT r{}; if (hTb) GetWindowRect(hTb, &r);
-                        double sc = hTb ? GetDpiForWindow(hTb)/96.0 : 2.0;
-                        auto tr = ch.TransformToVisual(pGrid);
-                        auto p0 = tr.TransformPoint(winrt::Windows::Foundation::Point{0,0});
-                        if (pGrid.ActualWidth() * sc > 3500 && p0.Y >= 0) {
-                            // 确保这个 Frame 在屏幕可见任务栏上（W=1920且高度48）
-                            if (ch.ActualWidth() > 1800 && ch.ActualHeight() > 40) {
-                                mainTray = tray;
-                                // 把 Frame 指针存进全局供实验用
-                                // 这里存一份独立副本
-                                extern std::shared_ptr<FrameworkElement> g_expFrame;
-                                g_expFrame = std::make_shared<FrameworkElement>(ch);
-                                break;
-                            }
-                        }
-                    }
+            if (!pGrid || pGrid.ActualWidth() < 1800) continue;
+            int nc = Media::VisualTreeHelper::GetChildrenCount(pGrid);
+            for (int c = 0; c < nc; ++c) {
+                auto ch = Media::VisualTreeHelper::GetChild(pGrid, c).try_as<FrameworkElement>();
+                if (ch && SafeClassName(ch) == L"Taskbar.TaskbarFrame" && ch.ActualWidth() > 1800 && ch.ActualHeight() > 40) {
+                    g_expFrame = std::make_shared<FrameworkElement>(ch);
+                    break;
                 }
             }
-            if (mainTray) break;
         } catch (...) {}
+        if (g_expFrame) break;
     }
-    extern std::shared_ptr<FrameworkElement> g_expFrame;
-    if (!g_expFrame) { AppendLog(L"[v7] 未找到主任务栏 Frame"); return; }
+}
 
+struct BgOrchParam {
+    HWND hTaskbar;
+    double scale;
+    RECT trayRect;
+};
+
+static void BgExperimentThread(BgOrchParam bp) {
     auto* st = new ExperimentState();
     st->targetFrame = g_expFrame;
-    HWND hTaskbar = FindWindowW(L"Shell_TrayWnd", nullptr);
-    RunFromWindowThread(hTaskbar, ApplyReserveStep1, st, 10000);
-    Sleep(2500);
-    RunFromWindowThread(hTaskbar, CheckReserveStep2, st, 10000);
-    AppendLog(L"[v7] 进入25秒保持期，外部可测量与截图...");
-    Sleep(25000);
-    RunFromWindowThread(hTaskbar, CheckReserveStep2, st, 10000);
-    RunFromWindowThread(hTaskbar, RestoreReserveStep3, st, 10000);
-    Sleep(500);
-    RunFromWindowThread(hTaskbar, RestoreReserveStep3, st, 10000);
-    AppendLog(L"V7_EXPERIMENT_ALL_DONE");
+
+    bool ok1 = RunFromWindowThread(bp.hTaskbar, ApplyReserveStep1, st, 10000);
+    AppendLog(L"[v8] Apply on UI thread ok=" + std::to_wstring(ok1));
+    Sleep(4000); // 后台睡 4 秒，让 UI 线程跑布局动画
+
+    RunFromWindowThread(bp.hTaskbar, CheckReserveStep2, st, 10000);
+    AppendLog(L"[v8] CHECKPOINT_ACTIVE_READY"); // 外部脚本看到此标记开始测量与截图（此刻 Margin 已生效4秒+）
+
+    Sleep(25000); // 后台睡 25 秒保持期（UI 线程完全自由）
+
+    RunFromWindowThread(bp.hTaskbar, RestoreReserveStep3, st, 10000);
+    Sleep(800);
+    RunFromWindowThread(bp.hTaskbar, CheckReserveStep2, st, 10000);
+    AppendLog(L"V8_EXPERIMENT_ALL_DONE");
+}
+
+static DWORD WINAPI BgExpEntry(LPVOID p) {
+    auto bp = std::unique_ptr<BgOrchParam>(static_cast<BgOrchParam*>(p));
+    BgExperimentThread(*bp);
+    return 0;
 }
 struct ProbeContext {
     com_ptr<IXamlDiagnostics> diag;
@@ -618,8 +614,14 @@ static DWORD WINAPI ContextWorkerThread(LPVOID param) {
 
     if (hTaskbar) {
         WalkParam* wp = new WalkParam{ctx->diag, ctx->data};
-        bool ok = RunFromWindowThread(hTaskbar, DoWalk, wp, 20000);
-        AppendLog(L"[Context] RunFromWindowThread 结果 ok=" + std::to_wstring(ok));
+                bool ok = RunFromWindowThread(hTaskbar, DoWalk, wp, 10000);
+        AppendLog(L"[Context] Locate frame ok=" + std::to_wstring(ok));
+        if (g_expFrame) {
+            RECT tr{}; GetWindowRect(hTaskbar, &tr);
+            BgOrchParam* bp = new BgOrchParam{hTaskbar, (double)GetDpiForWindow(hTaskbar)/96.0, tr};
+            HANDLE hExp = CreateThread(nullptr, 0, BgExpEntry, bp, 0, nullptr);
+            if (hExp) { WaitForSingleObject(hExp, 60000); CloseHandle(hExp); }
+        }
     } else {
         AppendLog(L"[Context] 找不到 Shell_TrayWnd!");
     }
@@ -700,7 +702,7 @@ STDAPI DllCanUnloadNow() {
 }
 
 static std::wstring FixedLogPath() {
-    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v7.txt";
+    return L"C:\\Users\\Public\\Documents\\tm_probe_result_v8.txt";
 }
 static void WriteLogFixed(const std::wstring& s) {
     AcquireSRWLockExclusive(&g_logLock);
