@@ -25,7 +25,7 @@ using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
 
 static const CLSID CLSID_TMKnobTap =
-    {0x9c4e1a72, 0x8b3d, 0x4f21, {0xb5, 0x6a, 0x1d, 0x2e, 0x3f, 0x4a, 0x5b, 0x6c}};
+    {0x1b2c3d4e, 0x5f6a, 0x4789, {0x8a, 0x9b, 0x0c, 0x1d, 0x2e, 0x3f, 0x4a, 0x5b}};
 
 static const wchar_t* LOG_PATH = L"C:\\Users\\Public\\Documents\\tm_knob_log.txt";
 static const wchar_t* CMD_PATH = L"C:\\Users\\Public\\Documents\\tm_knob_cmd.txt";
@@ -175,6 +175,7 @@ static InstanceHandle GetHandleOf(void* ins) {
 }
 
 static std::vector<InstanceHandle> g_trayHandles;
+static std::vector<InstanceHandle> g_frameHandles;
 
 struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::non_agile> {
     HRESULT STDMETHODCALLTYPE OnVisualTreeChange(ParentChildRelation relation, VisualElement element, VisualMutationType mutationType) noexcept override {
@@ -182,7 +183,9 @@ struct Watcher : winrt::implements<Watcher, IVisualTreeServiceCallback2, winrt::
             if (mutationType == Add) {
                 std::wstring typeStr = element.Type ? element.Type : L"";
                 if (typeStr == L"SystemTray.SystemTrayFrame") {
-                    if (g_trayHandles.size() < 8) g_trayHandles.push_back(element.Handle);
+                    if (g_trayHandles.size() < 12) g_trayHandles.push_back(element.Handle);
+                } else if (typeStr == L"Taskbar.TaskbarFrame") {
+                    if (g_frameHandles.size() < 12) g_frameHandles.push_back(element.Handle);
                 }
             }
         } catch (...) {}
@@ -647,32 +650,56 @@ static std::wstring ReadWholeFile(const wchar_t* path) {
     return buf;
 }
 
+static bool SafeConvertHandleToFE(InstanceHandle h, FrameworkElement* outFe) {
+    if (!g_diag || !h || !outFe) return false;
+    ::IInspectable* raw = nullptr;
+    HRESULT hr = g_diag->GetIInspectableFromHandle(h, &raw);
+    if (FAILED(hr) || !raw) return false;
+    winrt::com_ptr<::IInspectable> ins;
+    ins.attach(raw);
+    void* abi = nullptr;
+    HRESULT qhr = ins->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi);
+    if (FAILED(qhr) || !abi) return false;
+    outFe->attach(abi);
+    return true;
+}
+
+static double SafeGetActW(FrameworkElement fe) {
+    try { return fe ? fe.ActualWidth() : 0.0; } catch (...) { return 0.0; }
+}
+
 static void DoLocateFrame() {
-    try {
-        if (!g_diag) return;
-        for (auto hTray : g_trayHandles) {
-            ::IInspectable* raw = nullptr;
-            if (FAILED(g_diag->GetIInspectableFromHandle(hTray, &raw)) || !raw) continue;
-            com_ptr<::IInspectable> ins; ins.attach(raw);
-            void* abi = nullptr;
-            if (FAILED(ins->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
-            FrameworkElement tray{abi, take_ownership_from_abi};
-            g_ctx->trayDip = tray.ActualWidth();
-            auto pGridObj = tray.Parent();
-            auto pGrid = pGridObj ? pGridObj.try_as<Controls::Grid>() : Controls::Grid{nullptr};
-            if (!pGrid || pGrid.ActualWidth() < 1800) continue;
-            int nc = Media::VisualTreeHelper::GetChildrenCount(pGrid);
-            for (int c = 0; c < nc; ++c) {
-                auto ch = Media::VisualTreeHelper::GetChild(pGrid, c).try_as<FrameworkElement>();
-                if (ch && SafeClassName(ch) == L"Taskbar.TaskbarFrame" && ch.ActualWidth() > 1800) {
-                    *g_ctx->frame = ch;
-                    AppendLog(L"[Locate] 找到主 TaskbarFrame ActW=" + std::to_wstring(ch.ActualWidth()) + L" trayDip=" + std::to_wstring(g_ctx->trayDip));
-                    return;
-                }
-            }
+    AppendLog(L"[Locate] 开始定位 frameHandles=" + std::to_wstring(g_frameHandles.size()) + L" trayHandles=" + std::to_wstring(g_trayHandles.size()));
+    // 托盘宽取最大的 SystemTray 宽度
+    double maxTrayW = 0;
+    for (auto hT : g_trayHandles) {
+        FrameworkElement tFe{nullptr};
+        if (SafeConvertHandleToFE(hT, &tFe)) {
+            double w = SafeGetActW(tFe);
+            if (w > maxTrayW) maxTrayW = w;
         }
-        AppendLog(L"[Locate] 未定位到主 TaskbarFrame，trayHandles=" + std::to_wstring(g_trayHandles.size()));
-    } catch (...) {}
+    }
+    if (maxTrayW > 50) g_ctx->trayDip = maxTrayW;
+
+    double bestW = 0;
+    for (size_t i = 0; i < g_frameHandles.size(); ++i) {
+        FrameworkElement fe{nullptr};
+        if (!SafeConvertHandleToFE(g_frameHandles[i], &fe)) {
+            AppendLog(L"[Locate] frame#" + std::to_wstring(i) + L" 转 FE 失败");
+            continue;
+        }
+        double w = SafeGetActW(fe);
+        auto rep = FindByName(fe, L"TaskbarFrameRepeater", 0, 5);
+        bool hasRep = (rep != nullptr);
+        int sx = 0, sy = 0, sw = 0;
+        ScreenPos(fe, sx, sy, sw);
+        AppendLog(L"[Locate] 候选 frame#" + std::to_wstring(i) + L" ActW=" + std::to_wstring(w) + L" 屏X=" + std::to_wstring(sx) + L" 含Repeater=" + std::to_wstring(hasRep ? 1 : 0));
+        if (hasRep && w > bestW) {
+            bestW = w;
+            g_ctx->frame = std::make_shared<FrameworkElement>(fe);
+        }
+    }
+    AppendLog(L"[Locate] 定位结果=" + std::to_wstring(g_ctx->frame && *g_ctx->frame ? 1 : 0) + L" 最宽W=" + std::to_wstring(bestW) + L" trayDip=" + std::to_wstring(g_ctx->trayDip));
 }
 
 struct LocateParam { int dummy; };
@@ -798,7 +825,7 @@ using PFN_IXDE = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWS
 static HRESULT SafeCallIxdeInProc(PFN_IXDE fn, const wchar_t* loc) {
     HRESULT hr = E_FAIL;
     __try {
-        hr = fn(L"VisualDiagConnection1", GetCurrentProcessId(), L"", loc, CLSID_TMKnobTap, nullptr);
+        hr = fn(L"VisualDiagConnectionKnob2", GetCurrentProcessId(), L"", loc, CLSID_TMKnobTap, nullptr);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         hr = static_cast<HRESULT>(0xE0000002);
     }
