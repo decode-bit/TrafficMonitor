@@ -317,7 +317,7 @@ namespace {
     static std::shared_ptr<FrameworkElement> g_rep = nullptr;
 
     static bool g_applied = false;
-    static bool g_hasBaseline = false;
+    static bool g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
     static Thickness g_savedRepMargin{};
     static double g_savedRepMaxWidth = (std::numeric_limits<double>::infinity)();
     static HorizontalAlignment g_savedRepHA = HorizontalAlignment::Stretch;
@@ -325,7 +325,8 @@ namespace {
     static double g_trayReservePx = 0.0;       // 实测的任务栏右侧系统区预留宽（像素，本机约 938px）
     static double g_btnCapDip = 180.0;         // 应用按钮 MaxWidth 上限（DIP），默认原版上限 180 DIP
     static int g_lastBtnCount = -1;            // 上一次统计到的应用按钮个数，用于检测开关窗口
-    static bool g_tryFullCapPending = true;     // 开关窗口后是否已尝试一次性恢复原版上限
+    static bool g_tryFullCapPending = true;
+bool g_cleanedBtnCapsOnce = false;     // 开关窗口后是否已尝试一次性恢复原版上限
     static ULONGLONG g_settleUntilTick = 0;    // 修改参数后的布局稳定等待期，避免读到旧帧误判超调
     static std::vector<FrameworkElement> g_touchedBtns; // 本轮改过的按钮，供还原清除本地值
 
@@ -384,7 +385,7 @@ namespace {
         FrameworkElement rep = FindByName(frame, L"TaskbarFrameRepeater", 0, 6);
         if (!rep) FindRepeaterFallback(frame, rep, 0);
         g_rep = rep ? std::make_shared<FrameworkElement>(rep) : nullptr;
-        g_hasBaseline = false;
+        g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
         g_applied = false;
         lp->found = true;
         g_hasFrameAtomic.store(true);
@@ -567,69 +568,46 @@ namespace {
                 }
             }
 
-            // 5. 快速一次性收敛闭环（拒绝每轮减一点点导致的蠕动，同时严格防止 180 来回弹振荡）
-            // 三条互斥规则：
-            //   [规则1] 压缩态（右边缘顶死 targetRightPx）：说明期望总宽 > 可用宽且超出量未知，绝不按 slack 做微小步进，
-            //           而是直接一次性降到保守宽松上限 (desiredWAvailPx - 60) / (scale * nb)，一步跳出压缩态进入宽松态。
-            //           注意：此处不清 g_tryFullCapPending，让关窗恢复原版上限的机会在跳出压缩后依然生效。
-            //   [规则2] 宽松态且 g_tryFullCapPending（仅在应用按钮个数 nb 变化时置 true）：
-            //           只要 slack > 20px，一次性恢复到原版默认上限 180 DIP（360px），并立即消费掉标记（false）。
-            //           若 180 装得下，直接落在死区永久锁定（100% 原生宽度）；若装不下，后续由规则1/3收敛且绝不再回 180。
-            //   [规则3] 宽松态且非上述恢复步骤，但富余 slack > 60px：
-            //           在宽松态下 kCap（宽度顶在上限上的按钮数）可精确测得，用线性外推一次把上限升到目标富余 24px 处，
-            //           随后落入 [6, 60] 死区永久锁定，绝不蠕动。
-            size_t nb = visBtns.size();
-            double capPx = g_btnCapDip * scale;
-            int kCap = 0;
-            for (auto& b : visBtns) {
-                double wpx = b.ActualWidth() * scale;
-                if (std::abs(wpx - capPx) <= 6.0) kCap++;
-            }
-
-            if (static_cast<int>(nb) != g_lastBtnCount) {
-                g_lastBtnCount = static_cast<int>(nb);
-                if (nb > 0) g_tryFullCapPending = true;
-            }
-
-            double slackPx = targetRightPx - maxBtnRight;
-            ULONGLONG nowT = GetTickCount64();
-            if (nowT >= g_settleUntilTick && nb > 0) {
-                if (slackPx < 4.0 || maxBtnRight > targetRightPx + 1.0) {
-                    // 规则1：压缩态，一次跳到保守宽松上限（已不高于该值则不动，防止下限处死循环）
-                    double safeCap = (desiredWAvailPx - 60.0) / (scale * static_cast<double>(nb));
-                    if (safeCap < 96.0) safeCap = 96.0;
-                    if (safeCap > 180.0) safeCap = 180.0;
-                    if (g_btnCapDip > safeCap + 1.0) {
-                        g_btnCapDip = safeCap;
-                        g_settleUntilTick = nowT + 450;
-                    }
-                } else if (g_tryFullCapPending && slackPx > 20.0) {
-                    // 规则2：每次开关窗口后最多尝试一次恢复原版 180 DIP 上限
-                    g_tryFullCapPending = false;
-                    if (g_btnCapDip < 179.5) {
-                        g_btnCapDip = 180.0;
-                        g_settleUntilTick = nowT + 450;
-                    }
-                } else if (slackPx > 60.0 && g_btnCapDip < 179.5) {
-                    // 规则3：宽松态大空档，利用精确 kCap 一次升到目标位置（目标留 24px 富余）
-                    int kUse = (kCap > 0) ? kCap : static_cast<int>((nb + 1) / 2);
-                    if (kUse < 1) kUse = 1;
-                    double targetCap = g_btnCapDip + (slackPx - 24.0) / (kUse * scale);
-                    if (targetCap > 180.0) targetCap = 180.0;
-                    if (targetCap - g_btnCapDip >= 1.5) {
-                        g_btnCapDip = targetCap;
-                        g_settleUntilTick = nowT + 450;
-                    }
+            // 5. 纯净原生排版：只保留上方对容器 Repeater 的 MaxWidth 约束，绝不修改任何按钮的 MaxWidth。
+            // 这样 Windows 原生 TaskbarCollapsibleLayout 完全按系统原生算法与动画一次性完成开关窗重排，
+            // 杜绝外部闭环反复改按钮上限造成的「一弹一弹 / 蠕动恢复」。
+            // 仅在首次生效或发现残留的本地 MaxWidth 时清理一次（不周期打扰，避免打断原生过渡动画）。
+            bool& s_cleanedOnce = g_cleanedBtnCapsOnce;
+            if (!s_cleanedOnce) {
+                for (auto& b : allVis) {
+                    try {
+                        double mw = b.MaxWidth();
+                        if (std::isfinite(mw) && mw < 1700.0) {
+                            b.ClearValue(FrameworkElement::MaxWidthProperty());
+                        }
+                    } catch (...) {}
                 }
+                s_cleanedOnce = true;
             }
-            for (auto& b : visBtns) {
-                try {
-                    if (std::abs(b.MaxWidth() - g_btnCapDip) > 0.25) {
-                        b.MaxWidth(g_btnCapDip);
+            g_touchedBtns.clear();
+
+            // 诊断日志（写 %TEMP%\tm_slot_pure.log，每次测量追加一行）
+            try {
+                wchar_t tmpPath[MAX_PATH]{};
+                GetTempPathW(MAX_PATH, tmpPath);
+                std::wstring logFile = std::wstring(tmpPath) + L"tm_slot_pure.log";
+                FILE* fp = nullptr;
+                if (_wfopen_s(&fp, logFile.c_str(), L"a, ccs=UTF-8") == 0 && fp) {
+                    std::wstring wbuf;
+                    wchar_t line[256];
+                    double repActW = rep.ActualWidth() * scale;
+                    swprintf_s(line, L"[%llu] repL=%.0f repW=%.0f repMaxDip=%.1f nb=%zu maxR=%.0f targetR=%.0f slack=%.0f | W=",
+                        (unsigned long long)GetTickCount64(), repLeftPx, repActW, repMaxWidthDip, nb, maxBtnRight, targetRightPx, targetRightPx - maxBtnRight);
+                    wbuf = line;
+                    for (auto& b : visBtns) {
+                        wchar_t bw[32];
+                        swprintf_s(bw, L"%.0f,", b.ActualWidth() * scale);
+                        wbuf += bw;
                     }
-                } catch (...) {}
-            }
-            g_touchedBtns = visBtns;
+                    fwprintf(fp, L"%s\n", wbuf.c_str());
+                    fclose(fp);
+                }
+            } catch (...) {}
 
             g_applied = true;
             g_appliedAtomic.store(true);
@@ -670,7 +648,7 @@ namespace {
             g_touchedBtns.clear();
             g_applied = false;
             g_appliedAtomic.store(false);
-            g_hasBaseline = false;
+            g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
             g_btnCapDip = 180.0;
             g_lastBtnCount = -1;
             g_tryFullCapPending = true;
@@ -678,7 +656,7 @@ namespace {
         } catch (...) {
             g_applied = false;
             g_appliedAtomic.store(false);
-            g_hasBaseline = false;
+            g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
             mp->ok = true;
         }
     }
