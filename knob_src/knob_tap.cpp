@@ -166,7 +166,7 @@ static void ScreenPos(const FrameworkElement& el, int& sx, int& sy, int& sw) {
     } catch (...) {}
 }
 
-static InstanceHandle GetHandleOf(const IUnknown* ins) {
+static InstanceHandle GetHandleOf(void* ins) {
     InstanceHandle h = 0;
     if (g_diag && ins) {
         g_diag->GetHandleFromIInspectable((IInspectable*)ins, &h);
@@ -271,7 +271,7 @@ struct Snapshot {
     Thickness m0{}, m1{}, m2{}, m3{}, m4{};
     double maxw1 = 0, maxw2 = 0, maxw3 = 0;
     HorizontalAlignment ha1 = HorizontalAlignment::Stretch;
-    winrt::Windows::Foundation::IInspectable origLayout{nullptr};
+    winrt::com_ptr<::IInspectable> origLayout;
     InstanceHandle layoutPropIndex = 0;
     bool hasLayoutProp = false;
 };
@@ -290,15 +290,15 @@ static void SaveSnapshotOnce() {
         if (f3) { g_snap.m3 = f3.Margin(); g_snap.maxw3 = f3.MaxWidth(); }
         if (f4) g_snap.m4 = f4.Margin();
 
-        com_ptr<IVisualTreeService> vts;
-        if (SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts.put())))) {
+        com_ptr<IVisualTreeService2> vts2;
+        if (SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts2.put())))) {
             InstanceHandle rh = GetHandleOf(winrt::get_abi(f1));
             unsigned int pidx = 0;
-            if (rh && SUCCEEDED(vts->GetPropertyIndex(rh, L"Layout", &pidx))) {
+            if (rh && SUCCEEDED(vts2->GetPropertyIndex(rh, L"Layout", &pidx))) {
                 g_snap.layoutPropIndex = pidx;
                 g_snap.hasLayoutProp = true;
                 InstanceHandle vh = 0;
-                if (SUCCEEDED(vts->GetProperty(rh, pidx, &vh)) && vh) {
+                if (SUCCEEDED(vts2->GetProperty(rh, pidx, &vh)) && vh) {
                     ::IInspectable* raw = nullptr;
                     if (SUCCEEDED(g_diag->GetIInspectableFromHandle(vh, &raw)) && raw) {
                         g_snap.origLayout.attach(raw);
@@ -463,7 +463,7 @@ static void FullDump() {
         if (SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts.put()))) && SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts2.put())))) {
             InstanceHandle rh = GetHandleOf(winrt::get_abi(f1));
             unsigned int pidx = 0;
-            HRESULT hrIdx = vts->GetPropertyIndex(rh, L"Layout", &pidx);
+            HRESULT hrIdx = vts2->GetPropertyIndex(rh, L"Layout", &pidx);
             AppendLog(L"Repeater Layout propIdx hr=" + FormatHex(hrIdx) + L" idx=" + std::to_wstring(pidx));
             if (SUCCEEDED(hrIdx)) {
                 InstanceHandle vh = 0;
@@ -512,7 +512,7 @@ static void RestoreAll() {
             if (SUCCEEDED(g_diag->QueryInterface(IID_PPV_ARGS(vts.put())))) {
                 InstanceHandle rh = GetHandleOf(winrt::get_abi(f1));
                 InstanceHandle vh = 0;
-                g_diag->GetHandleFromIInspectable((IInspectable*)winrt::get_abi(g_snap.origLayout), &vh);
+                g_diag->GetHandleFromIInspectable((IInspectable*)g_snap.origLayout.get(), &vh);
                 HRESULT hrs = vts->SetProperty(rh, vh, static_cast<unsigned int>(g_snap.layoutPropIndex));
                 AppendLog(L"RESTORE Layout SetProperty hr=" + FormatHex(hrs));
             }
@@ -561,8 +561,10 @@ static void ApplyLayoutStack(const std::wstring& typeName, const std::wstring& o
     if (FAILED(hrc) || !lh) return;
 
     // 设 Orientation
+    com_ptr<IVisualTreeService2> vts2o;
+    g_diag->QueryInterface(IID_PPV_ARGS(vts2o.put()));
     unsigned int oidx = 0;
-    if (SUCCEEDED(vts->GetPropertyIndex(lh, L"Orientation", &oidx))) {
+    if (vts2o && SUCCEEDED(vts2o->GetPropertyIndex(lh, L"Orientation", &oidx))) {
         BSTR otn = SysAllocString(L"Orientation");
         BSTR ovl = SysAllocString(orientStr.c_str());
         InstanceHandle oh = 0;
@@ -576,8 +578,10 @@ static void ApplyLayoutStack(const std::wstring& typeName, const std::wstring& o
     }
 
     InstanceHandle rh = GetHandleOf(winrt::get_abi(f1));
+    com_ptr<IVisualTreeService2> vts2l;
+    g_diag->QueryInterface(IID_PPV_ARGS(vts2l.put()));
     unsigned int lidx = 0;
-    if (SUCCEEDED(vts->GetPropertyIndex(rh, L"Layout", &lidx))) {
+    if (vts2l && SUCCEEDED(vts2l->GetPropertyIndex(rh, L"Layout", &lidx))) {
         HRESULT hrset = vts->SetProperty(rh, lh, lidx);
         AppendLog(L"LAYOUT SetProperty(Repeater.Layout) hr=" + FormatHex(hrset));
     }
