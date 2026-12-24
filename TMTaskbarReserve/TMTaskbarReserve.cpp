@@ -327,7 +327,6 @@ static bool g_cleanedBtnCapsOnce = false;
     static double g_btnCapDip = 180.0;         // 应用按钮 MaxWidth 上限（DIP），默认原版上限 180 DIP
     static int g_lastBtnCount = -1;            // 上一次统计到的应用按钮个数，用于检测开关窗口
     static bool g_tryFullCapPending = true;
-bool g_cleanedBtnCapsOnce = false;     // 开关窗口后是否已尝试一次性恢复原版上限
     static ULONGLONG g_settleUntilTick = 0;    // 修改参数后的布局稳定等待期，避免读到旧帧误判超调
     static std::vector<FrameworkElement> g_touchedBtns; // 本轮改过的按钮，供还原清除本地值
 
@@ -586,6 +585,7 @@ bool g_cleanedBtnCapsOnce = false;     // 开关窗口后是否已尝试一次�
                 s_cleanedOnce = true;
             }
             g_touchedBtns.clear();
+            size_t nb = visBtns.size();
 
             // 诊断日志（写 %TEMP%\tm_slot_pure.log，每次测量追加一行）
             try {
@@ -647,6 +647,7 @@ bool g_cleanedBtnCapsOnce = false;     // 开关窗口后是否已尝试一次�
                 try { b.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
             }
             g_touchedBtns.clear();
+            size_t nb = visBtns.size();
             g_applied = false;
             g_appliedAtomic.store(false);
             g_hasBaseline = false; g_cleanedBtnCapsOnce = false;
