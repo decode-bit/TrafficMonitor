@@ -7,17 +7,72 @@ on:
     paths:
       - '.github/workflows/build-avoid.yml'
       - 'TrafficMonitor/**'
+      - 'TMTaskbarReserve/**'
       - 'OpenHardwareMonitorApi/**'
 
 permissions:
   contents: write
 
 jobs:
-  build_standard:
-    name: Build Standard x64 (with temperature support)
+  build_slot:
+    name: Build TMTaskbarReserve Slot DLL
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile TMTaskbarReserve.dll (/MT static CRT)
+        shell: cmd
+        run: |
+          cl /nologo /EHsc /O2 /std:c++20 /utf-8 /MT /LD TMTaskbarReserve\TMTaskbarReserve.cpp TMTaskbarReserve\TMTaskbarReserve.def /Fe:TMTaskbarReserve.dll /Fo:TMTaskbarReserve\TMTaskbarReserve.obj /link ole32.lib oleaut32.lib runtimeobject.lib user32.lib advapi32.lib
+      - name: Verify DLL exports (hard gate)
+        shell: pwsh
+        run: |
+          python -c @"
+          import struct, sys
+          data = open('TMTaskbarReserve.dll', 'rb').read()
+          pe = struct.unpack_from('<I', data, 0x3C)[0]
+          coff = pe + 4
+          nsec = struct.unpack_from('<H', data, coff+2)[0]
+          osz = struct.unpack_from('<H', data, coff+16)[0]
+          opt = coff + 20
+          exp_rva, _ = struct.unpack_from('<II', data, opt+112)
+          assert exp_rva != 0, 'NO EXPORT TABLE - ABORT'
+          secs = []
+          for i in range(nsec):
+              off = opt + osz + i*40
+              vs, va, rsz, rp = struct.unpack_from('<IIII', data, off+8)
+              secs.append((va, max(vs, rsz), rp))
+          def r2o(r):
+              for va, vs, rp in secs:
+                  if va <= r < va + vs: return rp + r - va
+          eo = r2o(exp_rva)
+          assert eo is not None
+          nn = struct.unpack_from('<I', data, eo+24)[0]
+          nr = struct.unpack_from('<I', data, eo+32)[0]
+          names = [data[r2o(struct.unpack_from('<I', data, r2o(nr)+k*4)[0]):].split(b'\x00')[0].decode() for k in range(nn)]
+          print('EXPORTED:', names)
+          assert 'DllGetClassObject' in names and 'DllCanUnloadNow' in names, 'MISSING COM EXPORTS'
+          print('EXPORT CHECK PASSED')
+          "@
+      - name: Upload slot DLL artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TMTaskbarReserve-DLL
+          path: TMTaskbarReserve.dll
+          retention-days: 30
+
+  build_standard:
+    name: Build Standard x64 (with temperature support)
+    runs-on: windows-2022
+    needs: [ build_slot ]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download TMTaskbarReserve.dll
+        uses: actions/download-artifact@v4
+        with:
+          name: TMTaskbarReserve-DLL
+          path: slot_dll
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@v2
@@ -40,9 +95,14 @@ jobs:
             Write-Error "TrafficMonitor.exe not found in $outDir"
             exit 1
           }
+          if (-not (Test-Path "slot_dll\TMTaskbarReserve.dll")) {
+            Write-Error "TMTaskbarReserve.dll artifact missing!"
+            exit 1
+          }
           $pkg = "pkg_standard"
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
           Copy-Item "$outDir\TrafficMonitor.exe" $pkg
+          Copy-Item "slot_dll\TMTaskbarReserve.dll" $pkg
           if (Test-Path "$outDir\OpenHardwareMonitorApi.dll") { Copy-Item "$outDir\OpenHardwareMonitorApi.dll" $pkg }
           if (Test-Path "$outDir\LibreHardwareMonitorLib.dll") { Copy-Item "$outDir\LibreHardwareMonitorLib.dll" $pkg }
           Copy-Item "TrafficMonitor\language" $pkg -Recurse -Force
@@ -59,8 +119,15 @@ jobs:
   build_lite:
     name: Build Lite x64
     runs-on: windows-2022
+    needs: [ build_slot ]
     steps:
       - uses: actions/checkout@v4
+
+      - name: Download TMTaskbarReserve.dll
+        uses: actions/download-artifact@v4
+        with:
+          name: TMTaskbarReserve-DLL
+          path: slot_dll
 
       - name: Add msbuild to PATH
         uses: microsoft/setup-msbuild@v2
@@ -76,9 +143,14 @@ jobs:
             Write-Error "TrafficMonitor.exe not found in $outDir"
             exit 1
           }
+          if (-not (Test-Path "slot_dll\TMTaskbarReserve.dll")) {
+            Write-Error "TMTaskbarReserve.dll artifact missing!"
+            exit 1
+          }
           $pkg = "pkg_lite"
           New-Item -ItemType Directory -Force -Path $pkg | Out-Null
           Copy-Item "$outDir\TrafficMonitor.exe" $pkg
+          Copy-Item "slot_dll\TMTaskbarReserve.dll" $pkg
           Get-ChildItem "$outDir\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $pkg
           Copy-Item "TrafficMonitor\language" $pkg -Recurse -Force
           Compress-Archive -Path "$pkg\*" -DestinationPath "TrafficMonitor-V1.86-Avoid-Lite-x64.zip" -Force
@@ -119,16 +191,20 @@ jobs:
         run: |
           $tag = "v1.86-avoid"
           $notes = @"
-          TrafficMonitor V1.86 Fork（Windows 11 任务栏智能避让版）
+          TrafficMonitor V1.86 Fork（Windows 11 任务栏固定区域预留版 —— 完整显示、不精简、不隐藏、零重叠）
 
-          改动说明：
-          1. 新增 Win11 任务栏智能避让引擎：自动感知开始按钮、搜索/小工具按钮、任务栏应用按钮（含带文字标签宽按钮）及其他程序嵌入任务栏的窗口。
-          2. 原位不重叠时不移动；重叠时自动选择最近空位（支持左/右边缘粘性锚定，不随网速位数微变抖动），原位持续宽敞 5 秒后自动回归。
-          3. 在“选项设置 - 任务栏 - Win11任务栏设置”中新增“自动避让任务栏图标和其他程序窗口”总开关（默认开启）和“优先位置”下拉选项（原位优先 / 优先左侧空位 / 优先右侧空位）。取消勾选即完全恢复原版行为。
-          4. 顺手修复 CommonData.cpp 中 ValidWindowOffsetLeft() 误改 window_offset_top 的原作者笔误。
-          5. 同步简体中文、繁体中文、英文多语言词条。
+          核心方案（彻底解决“启用显示任务栏窗口后与其他按钮重叠”）：
+          1. 不再去找按钮缝隙避让，也不再压缩/精简 TrafficMonitor 显示内容，绝不自动隐藏，也不修改系统“任务栏按钮合并”设置。
+          2. 新增随主程序同目录分发的轻量模块 TMTaskbarReserve.dll：在 Windows 11 任务栏 XAML 布局层给按钮排布区设置右边距，从布局源头让按钮区固定让出紧贴系统托盘左侧的一块独立区域。
+          3. 窗口尺寸即预留宽度：你完整配置需要多宽（例如 423px），就原生让出多宽（两侧各留 4px 安全间距），窗口始终稳稳放在这条专属区域内，与其他任务栏按钮天然零重叠。
+          4. 按钮排布随任务栏空间自动适配：可用宽度收窄时，Win11 原生任务栏按钮会自动收紧文字标签以尽量全部保留在可见区域。
+          5. 全自动挂载与还原：TrafficMonitor 启动（且开启“自动避让”）时自动注入生效；取消勾选“自动避让”、关闭“显示任务栏窗口”或退出程序时自动还原任务栏宽度；即使 TrafficMonitor 被强制结束或崩溃，模块也会在 6 秒内自动还原，不留空白。
 
-          - Standard 版：含温度监控接口（与你本机 V1.86 标准版一致）。
+          使用说明：
+          - Standard 版含温度监控接口（与本机原版一致），Lite 版不含温度接口。请务必整包解压，保证 TMTaskbarReserve.dll 与 TrafficMonitor.exe 在同一目录！
+          - 开关沿用：选项设置 - 任务栏 - Win11任务栏设置 - “自动避让任务栏图标和其他程序窗口”（默认开启）。关闭该开关即完全回到原版摆放方式并立即释放预留区域。
+
+          - Standard 版：含温度监控接口。
           - Lite 版：精简版（不带温度接口）。
 
           源码基线：zhongyang219/TrafficMonitor master (930f175)。
@@ -136,9 +212,9 @@ jobs:
           $existing = $null
           try { $existing = gh release view $tag --json tagName 2>$null } catch {}
           if (-not $existing) {
-            gh release create $tag --target $env:GITHUB_SHA --title "V1.86 Win11 任务栏智能避让版" --notes $notes --latest=false
+            gh release create $tag --target $env:GITHUB_SHA --title "V1.86 Win11 任务栏固定区域预留版（完整显示零重叠）" --notes $notes --latest=false
           } else {
-            gh release edit $tag --notes $notes --target $env:GITHUB_SHA
+            gh release edit $tag --title "V1.86 Win11 任务栏固定区域预留版（完整显示零重叠）" --notes $notes --target $env:GITHUB_SHA
           }
           $zips = Get-ChildItem "dist\*.zip"
           foreach ($z in $zips) {
