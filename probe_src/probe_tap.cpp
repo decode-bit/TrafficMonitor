@@ -467,7 +467,7 @@ struct SimpleFactory : winrt::implements<SimpleFactory<T>, IClassFactory, winrt:
     }
 };
 
-extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try {
+__declspec(dllexport) STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try {
     if (rclsid == CLSID_TMProbeTap) {
         *ppv = nullptr;
         auto fac = winrt::make_self<SimpleFactory<TapObject>>(); return fac.as(riid, ppv);
@@ -477,7 +477,7 @@ extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllGetClassObject(REF
     return E_FAIL;
 }
 
-extern "C" __declspec(dllexport) HRESULT STDMETHODCALLTYPE DllCanUnloadNow() {
+__declspec(dllexport) STDAPI DllCanUnloadNow() {
     return S_FALSE;
 }
 
