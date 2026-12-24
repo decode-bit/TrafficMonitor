@@ -25,11 +25,11 @@ using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
 
 static const CLSID CLSID_TMKnobTap =
-    {0x3d4e5f60, 0x7b8c, 0x49a1, {0xac, 0xbd, 0x2e, 0x3f, 0x4a, 0x5b, 0x6c, 0x7d}};
+    {0x4e5f6071, 0x8c9d, 0x4ab2, {0xbd, 0xce, 0x3f, 0x4a, 0x5b, 0x6c, 0x7d, 0x8e}};
 
-static const wchar_t* LOG_PATH = L"C:\\Users\\Public\\Documents\\tm_knob5_log.txt";
-static const wchar_t* CMD_PATH = L"C:\\Users\\Public\\Documents\\tm_knob5_cmd.txt";
-static const wchar_t* DONE_PATH = L"C:\\Users\\Public\\Documents\\tm_knob5_done.txt";
+static const wchar_t* LOG_PATH = L"C:\\Users\\Public\\Documents\\tm_knob6_log.txt";
+static const wchar_t* CMD_PATH = L"C:\\Users\\Public\\Documents\\tm_knob6_cmd.txt";
+static const wchar_t* DONE_PATH = L"C:\\Users\\Public\\Documents\\tm_knob6_done.txt";
 
 static SRWLOCK g_logLock = SRWLOCK_INIT;
 static HMODULE g_moduleHandle = nullptr;
@@ -628,6 +628,155 @@ struct CmdParam {
 
 static void __stdcall OnUiCommand(void* p);
 
+static InstanceHandle GetRepeaterLayoutHandle();
+
+static std::wstring ReadHandleValStr(InstanceHandle vh) {
+    if (!vh || !g_diag) return L"<null>";
+    ::IInspectable* raw = nullptr;
+    if (FAILED(g_diag->GetIInspectableFromHandle(vh, &raw)) || !raw) return L"<err>";
+    winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
+    // 先拿运行时类名（值类型装箱后类名包含类型信息，数值通过 IStringable 或已知接口读）
+    try {
+        winrt::com_ptr<winrt::Windows::Foundation::IStringable> istr;
+        if (SUCCEEDED(ins->QueryInterface(IID_PPV_ARGS(istr.put()))) && istr) {
+            hstring hs = istr->ToString();
+            std::wstring s = std::wstring(hs.c_str());
+            if (s != L"" && s.rfind(L"Windows.", 0) != 0 && s.rfind(L"Microsoft.", 0) != 0 && s.rfind(L"Taskbar.", 0) != 0) return s;
+        }
+    } catch (...) {}
+    // 拆箱基本类型：IBox 在 WinRT 中接口 IID 规则不同，改用 WindowsRuntimeMarshal 太复杂；
+    // 使用 IPropertyValue (Windows.Foundation.IPropertyValue) —— WinRT 所有装箱值类型都实现 IPropertyValue！
+    try {
+        // IID_IPropertyValue = {4BD682DD-7554-40E9-9A9B-82654EDE7E62}
+        IID iidPropVal = {0x4BD682DD, 0x7554, 0x40E9, {0x9A, 0x9B, 0x82, 0x65, 0x4E, 0xDE, 0x7E, 0x62}};
+        struct IPropValVTable : public ::IInspectable {
+            HRESULT (STDMETHODCALLTYPE *get_Type)(void* This, int* type);
+            HRESULT (STDMETHODCALLTYPE *get_IsNumericScalar)(void* This, BOOL* val);
+            HRESULT (STDMETHODCALLTYPE *GetUInt8)(void* This, uint8_t* val);
+            HRESULT (STDMETHODCALLTYPE *GetInt16)(void* This, int16_t* val);
+            HRESULT (STDMETHODCALLTYPE *GetUInt16)(void* This, uint16_t* val);
+            HRESULT (STDMETHODCALLTYPE *GetInt32)(void* This, int32_t* val);
+            HRESULT (STDMETHODCALLTYPE *GetUInt32)(void* This, uint32_t* val);
+            HRESULT (STDMETHODCALLTYPE *GetInt64)(void* This, int64_t* val);
+            HRESULT (STDMETHODCALLTYPE *GetUInt64)(void* This, uint64_t* val);
+            HRESULT (STDMETHODCALLTYPE *GetSingle)(void* This, float* val);
+            HRESULT (STDMETHODCALLTYPE *GetDouble)(void* This, double* val);
+            HRESULT (STDMETHODCALLTYPE *GetChar16)(void* This, wchar_t* val);
+            HRESULT (STDMETHODCALLTYPE *GetBoolean)(void* This, BOOL* val);
+            HRESULT (STDMETHODCALLTYPE *GetString)(void* This, HSTRING* val);
+        };
+        struct IPropVal : public ::IUnknown {
+            virtual HRESULT __stdcall QueryInterface(REFIID riid, void** ppv) = 0;
+            virtual ULONG __stdcall AddRef() = 0;
+            virtual ULONG __stdcall Release() = 0;
+            virtual HRESULT __stdcall GetIids(unsigned long*, IID**) = 0;
+            virtual HRESULT __stdcall GetRuntimeClassName(HSTRING*) = 0;
+            virtual HRESULT __stdcall GetTrustLevel(int*) = 0;
+            HRESULT (STDMETHODCALLTYPE *get_Type)(IPropVal*, int*);
+            HRESULT (STDMETHODCALLTYPE *get_IsNumericScalar)(IPropVal*, BOOL*);
+            HRESULT (STDMETHODCALLTYPE *GetUInt8)(IPropVal*, uint8_t*);
+            HRESULT (STDMETHODCALLTYPE *GetInt16)(IPropVal*, int16_t*);
+            HRESULT (STDMETHODCALLTYPE *GetUInt16)(IPropVal*, uint16_t*);
+            HRESULT (STDMETHODCALLTYPE *GetInt32)(IPropVal*, int32_t*);
+            HRESULT (STDMETHODCALLTYPE *GetUInt32)(IPropVal*, uint32_t*);
+            HRESULT (STDMETHODCALLTYPE *GetInt64)(IPropVal*, int64_t*);
+            HRESULT (STDMETHODCALLTYPE *GetUInt64)(IPropVal*, uint64_t*);
+            HRESULT (STDMETHODCALLTYPE *GetSingle)(IPropVal*, float*);
+            HRESULT (STDMETHODCALLTYPE *GetDouble)(IPropVal*, double*);
+            HRESULT (STDMETHODCALLTYPE *GetChar16)(IPropVal*, wchar_t*);
+            HRESULT (STDMETHODCALLTYPE *GetBoolean)(IPropVal*, BOOL*);
+            HRESULT (STDMETHODCALLTYPE *GetString)(IPropVal*, HSTRING*);
+        };
+        IPropVal* pv = nullptr;
+        if (SUCCEEDED(ins->QueryInterface(iidPropVal, (void**)&pv)) && pv) {
+            int vt = 0;
+            pv->get_Type(pv, &vt);
+            std::wstring res;
+            // PropertyType: Empty=0,UInt8=1,Int16=2,UInt16=3,Int32=4,UInt32=5,Int64=6,UInt64=7,Single=8,Double=9,Char16=10,Boolean=11,String=12
+            if (vt == 11) { BOOL b=0; pv->GetBoolean(pv,&b); res = b ? L"true" : L"false"; }
+            else if (vt == 1) { uint8_t v=0; pv->GetUInt8(pv,&v); res = std::to_wstring(v); }
+            else if (vt == 2) { int16_t v=0; pv->GetInt16(pv,&v); res = std::to_wstring(v); }
+            else if (vt == 3) { uint16_t v=0; pv->GetUInt16(pv,&v); res = std::to_wstring(v); }
+            else if (vt == 4) { int32_t v=0; pv->GetInt32(pv,&v); res = std::to_wstring(v); }
+            else if (vt == 5) { uint32_t v=0; pv->GetUInt32(pv,&v); res = std::to_wstring(v); }
+            else if (vt == 6) { int64_t v=0; pv->GetInt64(pv,&v); res = std::to_wstring(v); }
+            else if (vt == 7) { uint64_t v=0; pv->GetUInt64(pv,&v); res = std::to_wstring(v); }
+            else if (vt == 8) { float f=0; pv->GetSingle(pv,&f); res = std::to_wstring(f); }
+            else if (vt == 9) { double d=0; pv->GetDouble(pv,&d); res = std::to_wstring(d); }
+            else if (vt == 12) { HSTRING hs=nullptr; if (SUCCEEDED(pv->GetString(pv,&hs)) && hs) { res = WindowsGetStringRawBuffer(hs,nullptr); WindowsDeleteString(hs); } }
+            else { res = L"type" + std::to_wstring(vt); }
+            pv->Release();
+            return res;
+        }
+    } catch (...) {}
+    return L"<obj>";
+}
+
+static void ScanAllPropertiesOnObject(const std::wstring& tag) {
+    InstanceHandle lh = GetRepeaterLayoutHandle();
+    AppendLog(L"=== ScanProps [" + tag + L"] layoutHandle=" + std::to_wstring((unsigned long long)lh) + L" ===");
+    if (!lh || !g_diag) return;
+    com_ptr<IVisualTreeService2> vts2;
+    if (FAILED(g_diag->QueryInterface(IID_PPV_ARGS(vts2.put())))) return;
+    int hit = 0;
+    // 扫描 0~2600 索引，过滤掉系统已知无关的通用属性（宽度、Margin 等前面已知的索引很少在这区间，直接全试）
+    for (unsigned int idx = 1; idx < 2600; ++idx) {
+        InstanceHandle vh = 0;
+        HRESULT hr = vts2->GetProperty(lh, idx, &vh);
+        if (SUCCEEDED(hr) && vh != 0) {
+            std::wstring valStr = ReadHandleValStr(vh);
+            if (valStr != L"<obj>" && valStr != L"<null>" && valStr != L"<err>" && valStr != L"type0") {
+                AppendLog(L"[SCAN " + tag + L"] idx=" + std::to_wstring(idx) + L" val=" + valStr);
+                hit++;
+            }
+        }
+    }
+    AppendLog(L"=== ScanProps [" + tag + L"] 结束，非空属性数=" + std::to_wstring(hit) + L" ===");
+}
+
+static void DumpHierarchyExact() {
+    auto f0 = GetTarget(0);
+    if (!f0) { AppendLog(L"DumpHierarchyExact 无 Frame"); return; }
+    int sx, sy, sw;
+    ScreenPos(f0, sx, sy, sw);
+    AppendLog(L"[H] Frame X=" + std::to_wstring(sx) + L" W=" + std::to_wstring(sw) + L" ActW=" + std::to_wstring(f0.ActualWidth()));
+    auto dumpOne = [&](const wchar_t* label, const FrameworkElement& el) {
+        if (!el) return;
+        int x, y, w; ScreenPos(el, x, y, w);
+        AppendLog(L"[H] " + std::wstring(label) + L" (" + SafeClassName(el) + L" name=" + SafeName(el) + L") X=" + std::to_wstring(x) + L" W=" + std::to_wstring(w) + L" HA=" + std::to_wstring((int)el.HorizontalAlignment()) + L" Margin=" + std::to_wstring(el.Margin().Left) + L"," + std::to_wstring(el.Margin().Right));
+    };
+    auto rep = FindByName(f0, L"TaskbarFrameRepeater", 0, 5);
+    if (rep) {
+        dumpOne(L"Repeater", rep);
+        auto p = rep.Parent();
+        if (p) {
+            try {
+                FrameworkElement pfe = p.as<FrameworkElement>();
+                dumpOne(L"Repeater父", pfe);
+                auto gp = p.Parent();
+                if (gp) {
+                    try { FrameworkElement gfe = gp.as<FrameworkElement>(); dumpOne(L"Repeater祖父", gfe); } catch (...) {}
+                }
+            } catch (...) {}
+        }
+        // 打印 Repeater 所有在屏（sx > -5000 且 sx < 5000）的子项
+        std::vector<FrameworkElement> btns;
+        CollectButtons(f0, btns, 0);
+        for (size_t i = 0; i < btns.size(); ++i) {
+            int x, y, w; ScreenPos(btns[i], x, y, w);
+            if (x > -5000 && x < 5000) {
+                AppendLog(L"[H] 可见项#" + std::to_wstring(i) + L" " + SafeClassName(btns[i]) + L" name=" + SafeName(btns[i]) + L" X=" + std::to_wstring(x) + L" W=" + std::to_wstring(w));
+            }
+        }
+    }
+    // 同时找托盘位置：遍历 Frame 根父级的子孙里类名含 SystemTray / SystemTrayFrame 的元素
+    auto rootP = f0.Parent();
+    for (int depth = 0; depth < 4 && rootP; ++depth) {
+        try { rootP = rootP.Parent(); } catch (...) { rootP = nullptr; }
+        if (!rootP) break;
+        // 用 XamlRoot 的 Content 更稳妥，但这里沿父链找兄弟节点
+    }
+}
 static std::vector<unsigned int> FindPropIndices(InstanceHandle h, const std::wstring& propName, const std::wstring& clsNameHint) {
     std::vector<unsigned int> idxList;
     com_ptr<IVisualTreeService> vts;
@@ -842,6 +991,14 @@ static void __stdcall OnUiCommand(void* p) {
             }
             case 42: {
                 InspectLayoutObject();
+                break;
+            }
+            case 50: {
+                DumpHierarchyExact();
+                break;
+            }
+            case 51: {
+                ScanAllPropertiesOnObject(cp->s1);
                 break;
             }
         }
