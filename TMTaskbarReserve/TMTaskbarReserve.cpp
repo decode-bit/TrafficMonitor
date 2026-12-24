@@ -568,23 +568,22 @@ static bool g_cleanedBtnCapsOnce = false;
                 }
             }
 
-            // 5. 纯净原生排版：只保留上方对容器 Repeater 的 MaxWidth 约束，绝不修改任何按钮的 MaxWidth。
-            // 这样 Windows 原生 TaskbarCollapsibleLayout 完全按系统原生算法与动画一次性完成开关窗重排，
-            // 杜绝外部闭环反复改按钮上限造成的「一弹一弹 / 蠕动恢复」。
-            // 仅在首次生效或发现残留的本地 MaxWidth 时清理一次（不周期打扰，避免打断原生过渡动画）。
-            bool& s_cleanedOnce = g_cleanedBtnCapsOnce;
-            if (!s_cleanedOnce) {
-                for (auto& b : allVis) {
-                    try {
-                        double mw = b.MaxWidth();
-                        if (std::isfinite(mw) && mw < 1700.0) {
-                            b.ClearValue(FrameworkElement::MaxWidthProperty());
-                        }
-                    } catch (...) {}
-                }
-                s_cleanedOnce = true;
+            // 5. 固定温和上限（常量，永不随 slack 变化）：只给按钮设一次固定 MaxWidth = 126 DIP (252px)，
+            // 该值高于 WorkBuddy(230px) / Clash Traffic(234px) 的自然宽，保证短中标签全词；
+            // 同时收窄超长网页标题的自然宽，避免超长标题挤占空间。
+            // 设好后数值恒定，后续每轮只在值不等（如新打开的窗口）时才写一次，稳态下绝不写属性，
+            // 完全交给 Windows 原生 TaskbarCollapsibleLayout 执行一次性恢复动画。
+            const double FIXED_BTN_MAX_DIP = 126.0;
+            std::vector<FrameworkElement> touched;
+            for (auto& b : allVis) {
+                try {
+                    if (std::abs(b.MaxWidth() - FIXED_BTN_MAX_DIP) > 0.25) {
+                        b.MaxWidth(FIXED_BTN_MAX_DIP);
+                    }
+                    touched.push_back(b);
+                } catch (...) {}
             }
-            g_touchedBtns.clear();
+            g_touchedBtns = touched;
             size_t nb = visBtns.size();
 
             // 诊断日志（写 %TEMP%\tm_slot_pure.log，每次测量追加一行）
