@@ -1,5 +1,93 @@
 **简体中文 | [English](./README_en-us.md)**
 
+# TrafficMonitor · Win11 任务栏零重叠修复版（社区维护 Fork）
+
+> 本仓库 Fork 自原作者 [zhongyang219/TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor)，专门修复 **Windows 11（特别是 Build 26100 / 26200 / 26300 及以上新版本）开启「显示任务栏窗口」后，与系统任务栏按钮重叠** 的问题。下方完整保留了原作者的项目介绍。
+
+[![GitHub release](https://img.shields.io/github/v/release/decode-bit/TrafficMonitor?label=%E4%BF%AE%E5%A4%8D%E7%89%88%20Release&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/releases/tag/v1.86-avoid)
+[![Build Avoid](https://img.shields.io/github/actions/workflow/status/decode-bit/TrafficMonitor/build-avoid.yml?branch=master&label=%E4%BA%91%E7%AB%AF%E7%BC%96%E8%AF%91&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/actions/workflows/build-avoid.yml)
+
+## 效果预览（实机实拍，非拼接图）
+
+测试环境：Windows 11 Build 26300.9974，3840×2160（200% 缩放）。
+
+![修复后任务栏局部效果：应用按钮完整显示、TrafficMonitor 完整槽位、磨砂背景连续](Screenshots/Win11_Slot_Reserve_Preview.png)
+
+<details>
+<summary>点击查看全宽 3840px 任务栏实拍</summary>
+
+![修复后全宽任务栏实拍](Screenshots/Win11_Slot_Reserve_Full.png)
+
+</details>
+
+## 与官方原版对比
+
+| 对比项 | 官方原版 v1.86 | 本 Fork 修复版 |
+| --- | --- | --- |
+| 新版 Win11（Build 26xxx）系统识别 | `FindWindowExW` 找不到新版任务栏组件时**误判为 Win10**，走错经典任务栏逻辑导致错位重叠 | 增加子窗口遍历兜底识别，**正确进入 Win11 分支** |
+| 开启「显示任务栏窗口」后 | 压在 QQ、Clash、浏览器等任务栏按钮上 | **从一开始预留固定槽位**，按钮群排在 TrafficMonitor 左侧，**零重叠** |
+| TrafficMonitor 显示内容 | 被按钮遮挡 | **完整显示**（不精简、不隐藏任何监测项） |
+| 任务栏磨砂背景 | 压盖或剪短背景导致右侧露出壁纸断层 | **全宽连续无断层**（不压外层任务栏背景控件） |
+| 其他任务栏按钮标签 | 被覆盖遮挡 | 常规短/中标签（如 `Steam`、`QQ` 等）完整显示全词；超长网页标题正常省略；开窗/关窗数量变化时自动收紧或回弹 |
+| 系统任务栏合并设置（`TaskbarGlomLevel`） | — | **完全不修改** |
+| 退出 / 异常崩溃后 | — | **1~2 秒内自动清除全部修改**，任务栏按钮恢复原样；重启软件自动恢复预留 |
+
+## 下载与安装
+
+前往本 Fork 的专属 Release 页面下载（**请勿下载上方原版链接中的官方包**，原版包不含此修复）：
+
+👉 **https://github.com/decode-bit/TrafficMonitor/releases/tag/v1.86-avoid**
+
+- **Standard x64（标准版，支持温度监控）**：[`TrafficMonitor-V1.86-Avoid-Standard-x64.zip`](https://github.com/decode-bit/TrafficMonitor/releases/download/v1.86-avoid/TrafficMonitor-V1.86-Avoid-Standard-x64.zip)（需要管理员权限运行）
+- **Lite x64（Lite 版，无温度监控）**：[`TrafficMonitor-V1.86-Avoid-Lite-x64.zip`](https://github.com/decode-bit/TrafficMonitor/releases/download/v1.86-avoid/TrafficMonitor-V1.86-Avoid-Lite-x64.zip)
+
+### 安装步骤
+
+1. **全新使用**：解压 zip 到任意文件夹，**确保 `TMTaskbarReserve.dll` 与 `TrafficMonitor.exe` 始终在同一个目录**，然后运行 `TrafficMonitor.exe`，在设置中正常勾选「显示任务栏窗口」即可。
+2. **覆盖已有安装**：先**完全退出**正在运行的旧版 TrafficMonitor（右键托盘图标 → 退出），再把压缩包内的 `TrafficMonitor.exe` 和 `TMTaskbarReserve.dll` 复制进去覆盖（保留你原有的 `config.ini`、皮肤、`language` 文件夹及硬件监控库不动），重新启动即可。
+3. 本功能**默认自动开启**，无需修改系统设置。
+
+### 如何临时关闭区域预留？
+
+如需恢复纯原版行为，关闭 TrafficMonitor 后，打开 `config.ini` 在 `[config]` 段添加或修改：
+
+```ini
+[config]
+win11_slot_reserve = 0
+```
+
+保存后重新启动 TrafficMonitor 即可（`win11_slot_reserve = 1` 为默认开启）。
+
+## 技术原理（供开发者与开源社区参考）
+
+本方案由两部分组成，代码均在本仓库内完全公开：
+
+1. **Win11 任务栏识别兜底（`TrafficMonitor/TrafficMonitor.cpp`）**
+   在新版 Windows 11（实测 Build 26300.9974）中，`Windows.UI.Composition.DesktopWindowContentBridge` 窗口真实存在于 `Shell_TrayWnd` 的子窗口列表中，但 Win32 `FindWindowExW` / `FindWindowW` 按类名查找会持续返回空句柄。官方原版 `CheckWindows11Taskbar()` 仅依赖该接口判断，导致 100% 误判为 Win10 并创建 `CClassicalTaskbarDlg` 去移动经典任务栏部件。本修复在 `FindWindowExW` 失败时，通过 `GetWindow(GW_CHILD)` + `GW_HWNDNEXT` 遍历 `Shell_TrayWnd` 直接子窗口并用 `GetClassNameW` 比对类名完成兜底识别。
+
+2. **任务栏原生排布预留（`TrafficMonitor/Win11SlotReserve.cpp` + `TMTaskbarReserve/TMTaskbarReserve.cpp`）**
+   - 主程序启动 Win11 任务栏窗口时，通过共享内存与资源管理器（explorer）内的轻量协调模块通信，并负责在同目录自动挂载、心跳监控与退出释放 `TMTaskbarReserve.dll`（不依赖第三方注入工具或常驻服务）。
+   - 模块在 explorer 内通过公开的 XAML 诊断接口接入 Win11 任务栏可视化树，仅调整按钮排布容器 `TaskbarFrameRepeater` 的水平对齐、边距与最大宽度，以及应用按钮 `Taskbar.TaskListButton` 的 `MaxWidth` 上限，**不替换布局器、不改 `TaskbarFrame` 外层尺寸（因此磨砂背景完整）、不改注册表合并设置**。
+   - 内置基于「按钮群右边缘富余空间（slack）」的闭环反馈算法：当开窗增多导致右边缘顶到目标边界时自动下调按钮宽度上限腾出空间；当关窗后富余空间变大时自动上调上限让按钮恢复自然宽度。设置合理的死区与稳定等待时间，保证既不来回抖动，也不会因系统重排出现死锁。
+   - 看门狗持续监控主程序进程与心跳，一旦 TrafficMonitor 正常退出、关闭任务栏窗口或被强制结束，自动通过 `ClearValue` 清除所有本地修改属性，使系统原生样式与居中排布完整接管。
+
+## 已知限制与适用范围
+
+- 默认在**任务栏窗口位于右侧（贴近系统通知区/托盘左侧）**时启用预留；若手动开启「任务栏窗口在左侧显示」，为避免干扰左侧排布会自动停用预留。
+- 任务栏总宽度有限，在同时打开非常多窗口时，物理上优先保证 **TrafficMonitor 完整不重叠 + 常规短中标签全词显示**，超长网页标题的省略号可能会多截几个字符。
+- 本方案针对 Windows 11 24H2 / 25H2 及更新预览版（已实测 Build 26100~26300 系列任务栏结构）设计；若未来 Windows 大版本彻底更换任务栏控件结构，可能需要跟进适配。
+
+## 参与共建与上游关系
+
+- 欢迎通过本仓库的 [Issues](https://github.com/decode-bit/TrafficMonitor/issues) 反馈问题或提交 PR。
+- 作者 `zhongyang219` 及其贡献者拥有原版代码的全部版权与荣誉。其中「Win11 任务栏识别兜底」属于纯 Win32 通用 bug 修复，非常欢迎上游直接采纳；「任务栏槽位预留」因涉及 explorer 内 XAML 排布调整，暂以独立 Fork 形式维护，供社区自由使用与参考。
+- 云端自动编译：推送到 `master` 后，GitHub Actions 工作流 [`.github/workflows/build-avoid.yml`](.github/workflows/build-avoid.yml) 会自动编译槽位 DLL、Standard x64 与 Lite x64，并自动更新 `v1.86-avoid` Release 页面。
+
+---
+
+# 以下是原版官方 README（保留自上游 zhongyang219/TrafficMonitor）
+**简体中文 | [English](./README_en-us.md)**
+
 [![Badge](https://img.shields.io/badge/link-996.icu-%23FF4D5B.svg?style=flat-square)](https://996.icu/#/en_US)
 [![LICENSE](https://img.shields.io/badge/license-Anti%20996-blue.svg?style=flat-square)](https://github.com/996icu/996.ICU/blob/master/LICENSE)
 [![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/zhongyang219/TrafficMonitor/main.yml?branch=master&label=Release%20CI&logo=github&style=flat-square)](https://github.com/zhongyang219/TrafficMonitor/actions?query=workflow:"Release+CI")

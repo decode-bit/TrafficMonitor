@@ -1,5 +1,87 @@
 **[简体中文](./README.md) | English**
 
+# TrafficMonitor · Windows 11 Taskbar Overlap Fix (Community Fork)
+
+> This repository is a fork of [zhongyang219/TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor), dedicated to fixing the issue where enabling **"Show Taskbar Window"** on **Windows 11 (especially Build 26100 / 26200 / 26300 and newer)** causes the TrafficMonitor widget to **overlap other taskbar buttons**. The original project README is preserved in full below.
+
+[![GitHub release](https://img.shields.io/github/v/release/decode-bit/TrafficMonitor?label=Fix%20Release&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/releases/tag/v1.86-avoid)
+[![Build Avoid](https://img.shields.io/github/actions/workflow/status/decode-bit/TrafficMonitor/build-avoid.yml?branch=master&label=Cloud%20Build&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/actions/workflows/build-avoid.yml)
+
+## Preview (Real Screenshots)
+
+Tested on Windows 11 Build 26300.9974 at 3840×2160 (200% DPI scaling).
+
+![Taskbar with native slot reserved for TrafficMonitor](Screenshots/Win11_Slot_Reserve_Preview.png)
+
+<details>
+<summary>Click to view full-width 3840px taskbar screenshot</summary>
+
+![Full taskbar screenshot](Screenshots/Win11_Slot_Reserve_Full.png)
+
+</details>
+
+## What This Fork Fixes
+
+| Item | Official v1.86 | This Fork |
+| --- | --- | --- |
+| Win11 taskbar detection on new builds | `FindWindowExW` fails on newer Win11 and **misdetects Win11 as Win10**, routing to legacy taskbar logic | Falls back to enumerating `Shell_TrayWnd` child window class names, **correctly entering the Win11 path** |
+| Taskbar window overlap | Covers app buttons like QQ, Clash, browsers | **Reserves a dedicated slot from the start** via native button-row layout, **zero overlap** |
+| TrafficMonitor content | Hidden under buttons | **Fully displayed** (no stripped items, no hiding) |
+| Acrylic taskbar background | Clipped or covered, exposing wallpaper seams | **Continuous and intact** across the entire taskbar |
+| App button labels | Covered by widget | Short/medium labels (e.g., `Steam`, `QQ`) remain complete; ultra-long titles ellipsize gracefully; automatically tightens or rebounds as windows open/close |
+| System combine setting (`TaskbarGlomLevel`) | — | **Never modified** |
+| Exit / crash recovery | — | **Restores original taskbar layout within 1–2 seconds** (even after force-killing TrafficMonitor) |
+
+## Download & Installation
+
+Download from **this fork's dedicated release** (do **not** use the official release links further down—those do not contain this fix):
+
+👉 **https://github.com/decode-bit/TrafficMonitor/releases/tag/v1.86-avoid**
+
+- **Standard x64 (with temperature monitoring)**: [`TrafficMonitor-V1.86-Avoid-Standard-x64.zip`](https://github.com/decode-bit/TrafficMonitor/releases/download/v1.86-avoid/TrafficMonitor-V1.86-Avoid-Standard-x64.zip) (requires administrator privileges)
+- **Lite x64 (without temperature monitoring)**: [`TrafficMonitor-V1.86-Avoid-Lite-x64.zip`](https://github.com/decode-bit/TrafficMonitor/releases/download/v1.86-avoid/TrafficMonitor-V1.86-Avoid-Lite-x64.zip)
+
+### Steps
+
+1. **Fresh install**: Extract the zip anywhere. Keep **`TMTaskbarReserve.dll` in the same folder as `TrafficMonitor.exe`**. Run `TrafficMonitor.exe` and enable "Show Taskbar Window" as usual.
+2. **Upgrade over an existing install**: Fully **exit** the running old TrafficMonitor first (right-click tray icon → Exit). Copy `TrafficMonitor.exe` and `TMTaskbarReserve.dll` from the zip into your existing folder, keeping your original `config.ini`, skins, `language` folder, and hardware monitoring DLLs untouched. Then start it again.
+3. The slot reservation is **enabled automatically by default**.
+
+### How to Disable Slot Reservation
+
+Close TrafficMonitor, edit `config.ini` under `[config]`, and set:
+
+```ini
+[config]
+win11_slot_reserve = 0
+```
+
+Save and restart TrafficMonitor (`1` is the default, enabled).
+
+## How It Works (For Developers)
+
+1. **Reliable Win11 Taskbar Detection (`TrafficMonitor/TrafficMonitor.cpp`)**: On newer Windows 11 builds, `FindWindowExW` fails to find `Windows.UI.Composition.DesktopWindowContentBridge` even though it exists as a direct child of `Shell_TrayWnd`. When `FindWindowExW` fails, we enumerate direct child windows with `GetWindow` + `GetClassNameW` so the Win11 branch (`CWin11TaskbarDlg`) is reliably selected.
+2. **Native Layout Slot Reservation (`TrafficMonitor/Win11SlotReserve.cpp` + `TMTaskbarReserve/TMTaskbarReserve.cpp`)**:
+   - A lightweight companion DLL placed alongside `TrafficMonitor.exe` is loaded into `explorer.exe` automatically and communicates with the main app over shared memory (with heartbeat watchdog and clean unmount/restore).
+   - Using the XAML diagnostics API, it adjusts only the `TaskbarFrameRepeater` alignment/margin/max-width and application button (`Taskbar.TaskListButton`) `MaxWidth`—never replacing the layout engine, never shrinking the taskbar frame (preserving the acrylic background), and never touching registry combine settings.
+   - A closed-loop controller tracks the right-edge slack relative to the TrafficMonitor window: it reduces button max-width caps when space gets tight and increases them when windows close so labels rebound to natural widths.
+   - On normal exit or forced termination, a watchdog calls `ClearValue` on all modified local properties so native XAML bindings and centering take over again.
+
+## Known Limitations
+
+- Slot reservation activates when the taskbar window is positioned on the **right side (next to the notification area)**. Left-side taskbar mode automatically disables reservation to avoid interference.
+- With an extreme number of open windows, priority is given to TrafficMonitor's integrity and keeping short/medium app labels unclipped; very long browser tab titles may ellipsize slightly earlier.
+
+## Contributing & Upstream Credit
+
+- Issues and PRs are welcome in [this repository](https://github.com/decode-bit/TrafficMonitor/issues).
+- Full credit and copyright for the original software belong to **zhongyang219** and all upstream contributors. The Win11 detection fallback is a clean Win32-only fix suitable for upstream adoption, while the native slot reservation is maintained here as an optional fork feature.
+
+---
+
+# Original README (Preserved from Upstream zhongyang219/TrafficMonitor)
+**[简体中文](./README.md) | English**
+
 [![Badge](https://img.shields.io/badge/link-996.icu-%23FF4D5B.svg?style=flat-square)](https://996.icu/#/en_US)
 [![LICENSE](https://img.shields.io/badge/license-Anti%20996-blue.svg?style=flat-square)](https://github.com/996icu/996.ICU/blob/master/LICENSE)
 [![GitHub Workflow Status](https://img.shields.io/github/actions/workflow/status/zhongyang219/TrafficMonitor/main.yml?branch=master&label=Release%20CI&logo=github&style=flat-square)](https://github.com/zhongyang219/TrafficMonitor/actions?query=workflow:"Release+CI")
