@@ -676,24 +676,10 @@ static bool g_cleanedBtnCapsOnce = false;
         return false;
     }
 
-    static void ProbeLog(const std::wstring& msg) try {
-        wchar_t tmpDir[MAX_PATH] = {};
-        if (!GetTempPathW(MAX_PATH, tmpDir)) return;
-        std::wstring full = std::wstring(tmpDir) + L"TMReserveMinimal.log";
-        HANDLE h = CreateFileW(full.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
-        SYSTEMTIME st{}; GetLocalTime(&st);
-        wchar_t line[4096];
-        _snwprintf_s(line, 4096, _TRUNCATE, L"[%02d:%02d:%02d.%03d] %s\r\n", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg.c_str());
-        int bytes = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
-        if (bytes > 1) {
-            std::vector<char> buf(bytes);
-            WideCharToMultiByte(CP_UTF8, 0, line, -1, buf.data(), bytes, nullptr, nullptr);
-            DWORD wr = 0;
-            WriteFile(h, buf.data(), static_cast<DWORD>(bytes - 1), &wr, nullptr);
-        }
-        CloseHandle(h);
-    } catch (...) {}
+    static void ProbeLog(const std::wstring&) noexcept
+    {
+        // 正式版不写任何临时诊断文件，保持零磁盘副作用。
+    }
 
     static std::wstring ShortName(const FrameworkElement& el) {
         std::wstring cn = SafeClassName(el);
