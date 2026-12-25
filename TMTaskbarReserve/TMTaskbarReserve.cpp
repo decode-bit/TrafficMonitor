@@ -474,52 +474,6 @@ namespace {
         }
     };
 
-    struct AdviseParam {
-        com_ptr<IXamlDiagnostics> diag;
-        com_ptr<Watcher> watcher;                 // 强引用 Watcher（IVisualTreeServiceCallback2* 公有继承自 IVisualTreeServiceCallback*），即便超时也不产生悬空回调
-        SharedHandle done;
-        HRESULT hr = E_FAIL;
-        bool isAdvise = true;
-    };
-
-    static DWORD WINAPI AdviseCallThread(LPVOID p) {
-        // 子线程独立持有一份 shared_ptr：主线程超时直接返回也不影响这里的 diag / cb / done 存活
-        std::shared_ptr<AdviseParam> ap = *static_cast<std::shared_ptr<AdviseParam>*>(p);
-        delete static_cast<std::shared_ptr<AdviseParam>*>(p);
-
-        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        bool coOk = (hrCo == S_OK || hrCo == S_FALSE);
-        try {
-            auto service = ap->diag.as<IVisualTreeService3>();
-            if (ap->isAdvise) ap->hr = service->AdviseVisualTreeChange(ap->watcher.get());
-            else { service->UnadviseVisualTreeChange(ap->watcher.get()); ap->hr = S_OK; }
-        } catch (...) { ap->hr = E_FAIL; }
-
-        HANDLE hEv = ap->done ? ap->done->h : nullptr;
-        if (coOk) CoUninitialize();
-        // 最后再 SetEvent，唤醒前本函数不再访问 ap 的任何字段（仅 apLocal 析构安全执行）
-        if (hEv) SetEvent(hEv);
-        return 0;
-    }
-
-    static bool RunAdviseCall(com_ptr<IXamlDiagnostics> diag, const com_ptr<Watcher>& watcher, bool isAdvise) {
-        if (!diag || !watcher) return false;
-        auto ap = std::make_shared<AdviseParam>();
-        ap->diag = diag;
-        ap->watcher = watcher;
-        ap->isAdvise = isAdvise;
-        ap->done = NewEventHandle();
-        if (!ap->done || !ap->done->h) return false;
-
-        auto* arg = new std::shared_ptr<AdviseParam>(ap);
-        HANDLE h = CreateThread(nullptr, 0, AdviseCallThread, arg, 0, nullptr);
-        if (!h) { delete arg; return false; }
-        DWORD wr = WaitForSingleObject(ap->done->h, 12000);
-        CloseHandle(h);
-        // 超时直接返回 false：ap 与 cb 由子线程栈上的 apLocal 保活到线程结束，无任何句柄提前关闭或对象提前析构
-        return (wr == WAIT_OBJECT_0);
-    }
-
     // ---------------- 任务栏绑定状态（shared_ptr 管理；原子状态跨线程安全，非原子字段只在指定线程访问） ----------------
     struct BarState {
         HWND hTray = nullptr;
@@ -590,22 +544,114 @@ namespace {
         double trayWinWidthPx = 0.0;
         std::wstring probePrefix;
         std::vector<std::shared_ptr<FrameworkElement>> cands;
-        std::vector<std::wstring> origNames;
-        std::vector<std::wstring> probeNames;
         int matchedIndex = -1;
         bool bound = false;
         std::shared_ptr<FrameworkElement> outFrame;
         std::shared_ptr<FrameworkElement> outRep;
     };
 
+    // 注意：IXamlDiagnostics 仅在其原生 SetSite 调用上下文内能可靠解析 InstanceHandle，
+    // 跨线程或经 Win32 消息钩子调用时会对所有句柄返回 E_NOTFOUND (0x80070490)。
+    // 因此在 SetSite 内一次性将句柄解析为 XAML FrameworkElement 对象并缓存，后续仅遍历对象树，不再调用 GetIInspectableFromHandle。
+    static std::mutex g_cachedRootsMtx;
+    static std::vector<std::shared_ptr<FrameworkElement>> g_cachedRoots;
+
+    static void ResolveAndCacheVisualRoots(const com_ptr<IXamlDiagnostics>& diag) {
+        if (!diag) return;
+        try {
+            std::vector<std::shared_ptr<FrameworkElement>> newRoots;
+            auto snapTmp = std::make_shared<TreeSnapshot>();
+            auto wTmp = winrt::make_self<Watcher>(snapTmp);
+            com_ptr<IVisualTreeService3> svc;
+            try { svc = diag.as<IVisualTreeService3>(); } catch (...) {}
+            bool advOk = false;
+            if (svc && wTmp) {
+                try { advOk = SUCCEEDED(svc->AdviseVisualTreeChange(wTmp.get())); } catch (...) {}
+            }
+            if (advOk) {
+                ULONGLONG t0 = GetTickCount64();
+                size_t lastCount = 0;
+                ULONGLONG lastChangeTick = t0;
+                while (GetTickCount64() - t0 < 1800) {
+                    size_t cnt = 0;
+                    {
+                        std::lock_guard<std::mutex> lk(snapTmp->lock);
+                        cnt = snapTmp->taskbarFrames.size() + snapTmp->trayFrames.size();
+                    }
+                    if (cnt != lastCount) { lastCount = cnt; lastChangeTick = GetTickCount64(); }
+                    // Once we have handles and they have stayed stable for 250ms, initial push is complete
+                    if (cnt >= 2 && GetTickCount64() - lastChangeTick >= 250) break;
+                    Sleep(25);
+                }
+            }
+
+            std::vector<InstanceHandle> handles;
+            {
+                std::lock_guard<std::mutex> lk(snapTmp->lock);
+                handles = snapTmp->taskbarFrames;
+                for (auto h : snapTmp->trayFrames) handles.push_back(h);
+            }
+
+            for (InstanceHandle h : handles) {
+                try {
+                    ::IInspectable* raw = nullptr;
+                    if (FAILED(diag->GetIInspectableFromHandle(h, &raw)) || !raw) continue;
+                    winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
+                    void* abi = nullptr;
+                    if (FAILED(ins.get()->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
+                    FrameworkElement fe{abi, take_ownership_from_abi};
+                    newRoots.push_back(std::make_shared<FrameworkElement>(fe));
+                    try {
+                        auto pObj = fe.Parent();
+                        if (pObj) {
+                            auto pFe = pObj.try_as<FrameworkElement>();
+                            if (pFe) newRoots.push_back(std::make_shared<FrameworkElement>(pFe));
+                        }
+                    } catch (...) {}
+                } catch (...) {}
+            }
+
+            if (svc && wTmp) {
+                try { svc->UnadviseVisualTreeChange(wTmp.get()); } catch (...) {}
+            }
+
+            if (!newRoots.empty()) {
+                std::vector<std::shared_ptr<FrameworkElement>> dedup;
+                std::vector<void*> seen;
+                for (auto& f : newRoots) {
+                    if (!f || !*f) continue;
+                    void* key = winrt::get_abi(*f);
+                    bool dup = false;
+                    for (void* k : seen) { if (k == key) { dup = true; break; } }
+                    if (!dup) { seen.push_back(key); dedup.push_back(f); }
+                }
+                std::lock_guard<std::mutex> lk(g_cachedRootsMtx);
+                g_cachedRoots = dedup;
+            }
+        } catch (...) {}
+    }
+
+    static void WalkTreeForFrame(const FrameworkElement& node, int depth, const std::function<void(const FrameworkElement&)>& visitor) {
+        if (!node || depth > 10) return;
+        try {
+            visitor(node);
+            int nc = Media::VisualTreeHelper::GetChildrenCount(node);
+            for (int i = 0; i < nc && i < 60; ++i) {
+                try {
+                    auto ch = Media::VisualTreeHelper::GetChild(node, i).try_as<FrameworkElement>();
+                    if (ch) WalkTreeForFrame(ch, depth + 1, visitor);
+                } catch (...) {}
+            }
+        } catch (...) {}
+    }
+
     static void CollectCandidatesImpl(const std::shared_ptr<LocateCtx>& lp) {
         if (!lp) return;
         try {
-            std::vector<InstanceHandle> tf, tbf;
+            std::vector<std::shared_ptr<FrameworkElement>> roots;
             {
-                std::lock_guard<std::mutex> lk(lp->snap->lock);
-                tf = lp->snap->trayFrames;
-                tbf = lp->snap->taskbarFrames;
+                std::lock_guard<std::mutex> lk(g_cachedRootsMtx);
+                roots = g_cachedRoots;
             }
             std::vector<FrameworkElement> rawList;
             auto pushIfFrame = [&](const FrameworkElement& ch) {
@@ -616,34 +662,9 @@ namespace {
                 } catch (...) {}
             };
 
-            for (InstanceHandle h : tf) {
-                try {
-                    ::IInspectable* raw = nullptr;
-                    if (FAILED(lp->diag->GetIInspectableFromHandle(h, &raw)) || !raw) continue;
-                    winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
-                    void* abi = nullptr;
-                    if (FAILED(ins.get()->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
-                    FrameworkElement trayFe{abi, take_ownership_from_abi};
-                    auto parentObj = trayFe.Parent();
-                    auto parentFe = parentObj ? parentObj.try_as<FrameworkElement>() : FrameworkElement{nullptr};
-                    if (!parentFe) continue;
-                    int nc = Media::VisualTreeHelper::GetChildrenCount(parentFe);
-                    for (int i = 0; i < nc && i < 60; ++i) {
-                        auto ch = Media::VisualTreeHelper::GetChild(parentFe, i).try_as<FrameworkElement>();
-                        pushIfFrame(ch);
-                    }
-                } catch (...) {}
-            }
-            for (InstanceHandle h : tbf) {
-                try {
-                    ::IInspectable* raw = nullptr;
-                    if (FAILED(lp->diag->GetIInspectableFromHandle(h, &raw)) || !raw) continue;
-                    winrt::com_ptr<::IInspectable> ins; ins.attach(raw);
-                    void* abi = nullptr;
-                    if (FAILED(ins.get()->QueryInterface(winrt::guid_of<FrameworkElement>(), &abi)) || !abi) continue;
-                    FrameworkElement ch{abi, take_ownership_from_abi};
-                    pushIfFrame(ch);
-                } catch (...) {}
+            for (auto& r : roots) {
+                if (!r) continue;
+                WalkTreeForFrame(*r, 0, pushIfFrame);
             }
 
             std::vector<void*> seen;
@@ -654,27 +675,10 @@ namespace {
                     for (void* k : seen) { if (k == key) { dup = true; break; } }
                     if (dup) continue;
                     seen.push_back(key);
-                    std::wstring orig = ch.Name().c_str();
-                    std::wstring probe = lp->probePrefix + std::to_wstring(lp->cands.size());
-                    ch.Name(probe.c_str());
                     lp->cands.push_back(std::make_shared<FrameworkElement>(ch));
-                    lp->origNames.push_back(orig);
-                    lp->probeNames.push_back(probe);
                 } catch (...) {}
             }
         } catch (...) {}
-    }
-
-    static void RestoreNamesImpl(const std::shared_ptr<LocateCtx>& lp) {
-        if (!lp) return;
-        for (size_t i = 0; i < lp->cands.size(); ++i) {
-            try {
-                if (lp->cands[i] && *lp->cands[i]) {
-                    const wchar_t* rn = (i < lp->origNames.size() && !lp->origNames[i].empty()) ? lp->origNames[i].c_str() : L"TaskbarFrame";
-                    (*lp->cands[i]).Name(rn);
-                }
-            } catch (...) {}
-        }
     }
 
     static void BindChosenImpl(const std::shared_ptr<LocateCtx>& lp) {
@@ -695,52 +699,6 @@ namespace {
         } catch (...) { lp->bound = false; }
     }
 
-    static int FindCandidateIndexViaUia(HWND hTargetTray, const std::vector<std::wstring>& probeNames) {
-        if (!hTargetTray || probeNames.empty()) return -1;
-        int foundIdx = -1;
-        IUIAutomation* pUia = nullptr;
-        IUIAutomationElement* pTrayEl = nullptr;
-        HRESULT hrCoc = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&pUia));
-        if (FAILED(hrCoc) || !pUia) return -1;
-
-        if (SUCCEEDED(pUia->ElementFromHandle(hTargetTray, &pTrayEl)) && pTrayEl) {
-            for (int round = 0; round < 5 && foundIdx < 0; ++round) {
-                for (size_t i = 0; i < probeNames.size(); ++i) {
-                    if (probeNames[i].empty()) continue;
-                    IUIAutomationCondition* pC1 = nullptr;
-                    IUIAutomationCondition* pC2 = nullptr;
-                    IUIAutomationCondition* pOr = nullptr;
-                    IUIAutomationElement* pFound = nullptr;
-                    VARIANT v1, v2;
-                    VariantInit(&v1); VariantInit(&v2);
-                    v1.vt = VT_BSTR; v1.bstrVal = SysAllocString(probeNames[i].c_str());
-                    v2.vt = VT_BSTR; v2.bstrVal = SysAllocString(probeNames[i].c_str());
-                    if (SUCCEEDED(pUia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v1, &pC1)) && pC1 &&
-                        SUCCEEDED(pUia->CreatePropertyCondition(UIA_NamePropertyId, v2, &pC2)) && pC2 &&
-                        SUCCEEDED(pUia->CreateOrCondition(pC1, pC2, &pOr)) && pOr) {
-                        if (SUCCEEDED(pTrayEl->FindFirst(TreeScope_Descendants, pOr, &pFound)) && pFound) {
-                            foundIdx = static_cast<int>(i);
-                        }
-                    }
-                    if (pFound) pFound->Release();
-                    if (pOr) pOr->Release();
-                    if (pC2) pC2->Release();
-                    if (pC1) pC1->Release();
-                    VariantClear(&v1); VariantClear(&v2);
-                    if (foundIdx >= 0) break;
-                }
-                if (foundIdx < 0 && round < 4) Sleep(60);
-            }
-        }
-        if (pTrayEl) pTrayEl->Release();
-        pUia->Release();
-        return foundIdx;
-    }
-
-    static void SetDiag(volatile LONG* field, LONG val) {
-        if (field) InterlockedExchange(field, val);
-    }
-
     static bool LocateMainFrameForTray(HWND hTray, const std::shared_ptr<BarState>& bar) {
         if (!bar || !hTray || !g_diag) {
             return false;
@@ -754,29 +712,48 @@ namespace {
         ctx->snap = std::make_shared<TreeSnapshot>();
         ctx->scale = scale;
         ctx->trayWinWidthPx = static_cast<double>(rcTray.right - rcTray.left);
-        ctx->probePrefix = L"TMResProbe_" + std::to_wstring(GetTickCount()) + L"_" + std::to_wstring(reinterpret_cast<ULONG_PTR>(hTray) & 0xFFFF) + L"_";
-
-        auto snap = ctx->snap;
-        auto watcher = winrt::make_self<Watcher>(snap);
-        bool adv1 = false, adv2 = false;
-        if (watcher) {
-            adv1 = RunAdviseCall(g_diag, watcher, true);
-            adv2 = RunAdviseCall(g_diag, watcher, false);
-        }
 
         bool colOk = RunBootSync(hTray, [ctx]() { CollectCandidatesImpl(ctx); }, 6000);
         if (!colOk || ctx->cands.empty()) {
-            if (!ctx->cands.empty()) (void)RunBootSync(hTray, [ctx]() { RestoreNamesImpl(ctx); }, 3000);
             return false;
         }
 
-        ctx->matchedIndex = FindCandidateIndexViaUia(hTray, ctx->probeNames);
-        if (ctx->matchedIndex < 0 && ctx->cands.size() == 1) {
-            HWND hMain = FindWindowW(L"Shell_TrayWnd", nullptr);
-            if (hTray == hMain) ctx->matchedIndex = 0;
-        }
+        // Prefer pure XAML geometry matching (no Name mutation, no UIA re-entry):
+        // each candidate's transformed origin in screen coordinates should fall near this tray's rect.
+        struct CandPt { double sx = 0, sy = 0; bool ok = false; };
+        auto pts = std::make_shared<std::vector<CandPt>>(ctx->cands.size());
+        (void)RunBootSync(hTray, [ctx, pts]() {
+            for (size_t i = 0; i < ctx->cands.size(); ++i) {
+                try {
+                    auto c = *ctx->cands[i];
+                    if (!c) continue;
+                    winrt::Windows::Foundation::Point p0{0, 0};
+                    auto m = c.TransformToVisual(nullptr).TransformPoint(p0);
+                    (*pts)[i].sx = m.X;
+                    (*pts)[i].sy = m.Y;
+                    (*pts)[i].ok = true;
+                } catch (...) {}
+            }
+        }, 3000);
 
-        (void)RunBootSync(hTray, [ctx]() { RestoreNamesImpl(ctx); }, 3000);
+        POINT ptCli{0, 0};
+        ClientToScreen(hTray, &ptCli);
+        double bestDist = 1e18;
+        int bestIdx = -1;
+        for (size_t i = 0; i < ctx->cands.size(); ++i) {
+            if (!(*pts)[i].ok) continue;
+            double sx = ptCli.x + (*pts)[i].sx;
+            double sy = ptCli.y + (*pts)[i].sy;
+            double cyc = (rcTray.top + rcTray.bottom) * 0.5;
+            double dx = (sx - rcTray.left) > 0 ? (sx - rcTray.left) : (rcTray.left - sx);
+            double dy = sy - cyc; if (dy < 0) dy = -dy;
+            double dist = dx + dy * 4.0;
+            if (sx >= rcTray.left - 160.0 * scale && sx <= rcTray.right + 160.0 * scale && dist < bestDist) {
+                bestDist = dist;
+                bestIdx = static_cast<int>(i);
+            }
+        }
+        ctx->matchedIndex = bestIdx;
         bool bindOk = false;
         if (ctx->matchedIndex >= 0) {
             bindOk = RunBootSync(hTray, [ctx]() { BindChosenImpl(ctx); }, 4000);
@@ -1567,10 +1544,18 @@ namespace {
             HRESULT hr = pUnkSite->QueryInterface(__uuidof(IXamlDiagnostics), diag.put_void());
             if (FAILED(hr) || !diag) return S_OK;
 
+            g_diag = diag;
+            // Resolve handle->IInspectable in SetSite's native COM call context (the only context where it works reliably).
+            bool needResolve = false;
+            {
+                std::lock_guard<std::mutex> lk(g_cachedRootsMtx);
+                needResolve = g_cachedRoots.empty();
+            }
+            if (needResolve) ResolveAndCacheVisualRoots(diag);
+
             static std::atomic<bool> started{false};
             bool expected = false;
             if (started.compare_exchange_strong(expected, true)) {
-                g_diag = diag;
                 HANDLE hThread = CreateThread(nullptr, 0, ReserveWorkerThread, nullptr, 0, nullptr);
                 if (hThread) CloseHandle(hThread);
             }

@@ -211,6 +211,11 @@ jobs:
              - 兼容 UAC 提权（修复 Standard 版以管理员身份运行后预留失效）：共享内存带兼容 Medium IL 的安全描述符，Medium IL 的 explorer 与提权后的 High IL 主程序可正常通信。
              - 稳态性能与内存安全：去除稳态 SnapshotRowItems 遍历，改为常驻消息窗口 PostMessage 异步派发 + shared_ptr 保活参数，消除跨线程超时 UAF 隐患。
              - 补充左侧停靠保护分支（task_bar_wnd_on_left 开启且 TM 在左侧时生效），并统一全部间距常数为 DIP 按 DPI 缩放。
+             - 代码审计五项修复：① 修复拥挤态退出/关闭任务栏窗口时 RestoreTask 因 std::move 后判空失误导致 Margin 与 LayoutUpdated 事件未清除的确定性 Bug（改为判共享指针本体，并加 restoreInFlight 原子防重与 Settle 结算后才置 dllStatus=3）。
+             - 消除 UI 线程 UIA 重入隐患：按钮左右边界改在 worker 线程通过 UIA 采集到原子缓存，UI 线程 Apply 只读缓存数值，不再在 Explorer 任务栏 UI 线程调用进程内 UIA。
+             - XAML 树重建与退出防漏：frameDead 改由 FrameResetTask 在 UI 线程先注销旧事件并复位 eventHookActive 再重定位；拥挤退出与心跳超时均可靠 ClearValue 还原（实机验证 1.3 秒内还原并连续稳定零抖动）。
+             - 边界与权限收紧：非紧凑退出判定适配窄屏/左对齐（阈值 60 DIP），副屏系统托盘兜底宽独立为 120 DIP（主屏保持 469 DIP）；共享内存 SDDL 普通用户 SID 收紧为 AU（Authenticated Users）。
+             - 冷启动句柄解析修复：重启 explorer 后首次加载时，改为仅在 TAP SetSite 原生 COM 调用上下文预解析视觉树根为 FrameworkElement 并缓存（及父容器），后续遍历缓存对象树配合 TransformToVisual 几何坐标匹配主/副屏 TaskbarFrame；彻底解决跨线程/窗口钩子上下文调用 GetIInspectableFromHandle 恒报 0x80070490 导致的冷启动预留失效，且全程不再临时改写控件 Name。
 
           使用说明：
           - Standard 版含温度监控接口（推荐），Lite 版不含温度接口。请务必整包解压，保证 TMTaskbarReserve.dll 与 TrafficMonitor.exe 在同一目录！
