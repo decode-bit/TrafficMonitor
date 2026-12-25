@@ -76,15 +76,16 @@ win11_slot_reserve = 0
 2. **任务栏原生排布预留（`TrafficMonitor/Win11SlotReserve.cpp` + `TMTaskbarReserve/TMTaskbarReserve.cpp`）**
    - **外部标准诊断通道加载（无 `CreateRemoteThread` 远程线程注入）**：主程序启动 Win11 任务栏窗口时，由外部后台线程直接调用 Windows 自带的 `InitializeXamlDiagnosticsEx`（使用系统内置连接名 `VisualDiagConnection1`）请求 `explorer.exe` 加载同目录的纯 COM TAP 插件 `TMTaskbarReserve.dll`（DLL 仅导出标准 `DllGetClassObject` 等 COM 接口，不自行跨进程注入）。随后主程序将自身屏幕坐标、宽度与目标任务栏句柄写入共享内存（含双向心跳监控，不依赖任何第三方工具或常驻服务），并每 100ms 自检窗口父子关系与屏幕绝对位置，保证 TM 稳稳停在自己的固定槽位。
    - **兼容 UAC 提权（Standard 版以管理员身份运行）**：共享内存内核对象在创建时附带兼容 Medium IL 的安全描述符（`SECURITY_ATTRIBUTES` + SDDL，带 Medium 完整性标签与宽松 DACL），因此即使 Standard 标准版因 UAC 被提升为 High IL（管理员权限）运行，Medium IL 的 `explorer.exe` 内模块也能正常打开共享内存并通信，预留不会失效。
-   - 模块在 explorer 内通过公开的 XAML 诊断接口接入 Win11 任务栏可视化树，**只给按钮排布容器 `TaskbarFrameRepeater` 设置一个固定的对称 `MaxWidth` 上限**。不修改任何对齐方式（保持系统原生 `Stretch`）、不写 `Margin`、**绝不给单个应用按钮 `Taskbar.TaskListButton` 写 `MaxWidth`**，也不改外层 `TaskbarFrame` 宽度（磨砂背景因此满宽连续）、不改注册表合并设置。
-   - **为什么未占满时完全无感（`ΔX=0, ΔW=0`）**：Windows 11 原生 `TaskbarCollapsibleLayout` 会从容器右边缘扣除内部系统区预留宽 `R` 作为可用右边界，并在「原生右边缘」与「该内部右边界」之间做钳制（`rowRight = min(natRight, repRight - R)`），预算充足时保持按钮原生宽度并在中心排布。设容器像素宽度 `MaxWidth = 2×(targetRight - center) + 2×R_safe` 后，内部可用右边界恰好落在 TM 左侧安全线 `targetRight`（TM 左边缘前 12px，且额外预留安全余量）处：只要原生按钮右边缘在安全线以内（即任务栏未占满），`min(natRight, 内部右边界) = natRight`，**按钮群的位置和宽度与「完全退出 TM」时逐像素一致**。
-   - **任务栏将占满时才原生避让、恢复绝不蠕动**：`MaxWidth` 只在首次绑定或 TM 槽位坐标变化、或被外部 XAML 刷新重置时才幂等写入一次，**稳态下绝不重复调用任何 setter、绝不按窗口数量小步逼近**。因此按钮数量变化时的压缩与恢复 100% 由 Windows 原生布局器与原生 XAML 动画一次性完成，不存在外部定时闭环导致的「蠕动式恢复」或「一弹一弹」。
-   - **切「背景透明」不复发重叠**：背景透明切换会销毁并重建任务栏窗口（`CloseTaskBarWnd` / `OpenTaskBarWnd`），期间共享内存开关可能短暂抖动或 `MaxWidth` 被重置。模块不依赖任何易漂移的「按钮基线偏移」，位置只取决于共享内存中的实时 `tmLeftPx` 与任务栏几何中心；即使 `MaxWidth` 被外部重置回无限大，稳态自检（1 秒低频自检一次；当 TM 槽位、DPI、任务栏矩形等输入变化时立即触发投递）也会将其幂等恢复为同一个固定值，彻底杜绝切透明后重叠。
-   - **纯异步消息派发与生命周期安全**：模块在 explorer 内为每个任务栏维护一个常驻隐藏消息窗口，所有 XAML 属性修改任务统一通过 `PostMessage` 投递到目标窗口所属 UI 线程异步执行，跨线程参数全部由 `std::shared_ptr` 持有保活，彻底消除旧式「跨线程调用 + 超时强退」造成的悬空指针（UAF）隐患；稳态下不再每轮遍历 `SnapshotRowItems` 收集按钮快照。所有间距与安全余量常数统一以 DIP（设备无关像素）定义，按 `scale = DPI / 96` 自动换算像素，兼容不同缩放倍率与 DPI 显示器。
-   - **双屏统一保护、无 TM 屏自动纯原生**：公式对主屏与副屏、有 TM 与无 TM 屏通用——无 TM 屏计算出的 `MaxWidth` 大于或等于本屏任务栏宽度，自然形同不设限，按钮完全按 Windows 原生居中排布（仅保留不越系统托盘/时钟边界的兜底上限）。主副屏切换时各自独立维护，互不干扰。
-   - **退出即彻底还原**：关闭「显示任务栏窗口」、退出 TM 或 TM 被强制结束（约 2 秒心跳超时）时，模块对所有曾接管的屏幕执行 `ClearValue`，清除 `MaxWidth` 等全部本地修改，任务栏立即恢复纯原生状态。
-
-
+   - 模块在 explorer 内通过公开的 XAML 诊断接口接入 Win11 任务栏可视化树，采用**双态自适应单边预留策略**，只作用于按钮排布容器 `TaskbarFrameRepeater`：永远不修改按钮对齐（保持原生 `Stretch`）、**绝不给单个应用按钮 `Taskbar.TaskListButton` 写 `MaxWidth`**、不改外层 `TaskbarFrame` 宽度（磨砂背景因此满宽连续）、不改注册表合并设置（`TaskbarAl` / `TaskbarGlomLevel` 一律不动）。
+   - **态一：纯原生居中态（默认，未占满时 100% 零属性干预，`ΔX=0, ΔW=0`）**：平时 `TaskbarFrameRepeater` 的 `Margin` 与 `MaxWidth` 都保持 `ClearValue`（原生初始状态）。只要应用按钮右边缘未逼近保护红线（TM 左边缘前 12px，或无 TM 屏的系统时钟左边界前 12px），**不写入任何 `Margin` 或 `MaxWidth`**，开始按钮与应用按钮的位置和全词宽度与「完全退出 TM」时逐像素一致。
+   - **态二：单边预留态（右边缘逼近红线时才切入，左墙彻底放开不挡空间）**：当应用按钮右边缘接近保护红线时，仅施加**单边 `Margin`**（右保护时只加 `Margin.Right`，左停靠保护时只加 `Margin.Left`），`MaxWidth` 始终放开（`ClearValue`），容器左边界保持 `0`：
+     - 过渡区（未触发原生紧凑）：由原生 `TaskbarCollapsibleLayout` 自行把按钮排布在安全右边界以内并保持全词标签，绝不压 TM；
+     - 重度拥挤（触发原生紧凑）：开始按钮直接左贴到屏幕最左 `x=0`，应用按钮铺满 `[0, 保护红线]`（比旧版对称 `MaxWidth` 把左边界焊在 237 时多出约 273px 可用宽度，左侧空间 100% 用上、大幅减少提前截字），右边缘精确停在 TM 左侧安全线以内。
+   - **迟滞回差防振荡 + 原生一次性恢复不蠕动**：退出单边预留态切回纯原生居中态时，设有 90 DIP（200% 缩放下 180px）的大迟滞回差并要求按钮已退出紧凑铺满态，临界点绝不来回乒乓；恢复目标仅为 `ClearValue` 或一次固定 `Margin`，所有位置与宽度动画 100% 交由 Windows 原生排布器一次性完成，**稳态幂等绝不重复写 setter、绝不按窗口数量小步逼近**，彻底杜绝「蠕动式恢复」。
+   - **切「背景透明」不复发重叠 + 三重触发稳态自检**：位置只取决于共享内存中的实时 `tmLeftPx` 与系统时钟/托盘几何，不依赖任何易漂移的按钮基线偏移；采用「输入参数变化立即投递 + 容器 `LayoutUpdated` 布局更新事件驱动（60ms 最小间隔合并去抖） + 1 秒低频兜底自检」三重触发。事件回调只通过弱引用异步投递 `PostMessage`，绝不直接重入修改 XAML 属性；切透明导致 XAML 属性或视觉树被重置后也能幂等恢复正确状态。
+   - **纯异步消息派发与生命周期安全**：模块在 explorer 内为每个任务栏维护一个常驻隐藏消息窗口（`HWND_MESSAGE`），所有 XAML 属性修改任务统一通过 `PostMessage` 投递到目标窗口所属 UI 线程异步执行，跨线程参数全部由 `std::shared_ptr` 持有保活，事件订阅捕获弱引用并在 `Restore` 时在 UI 线程注销，彻底消除跨线程超时 UAF 隐患；稳态不遍历 `SnapshotRowItems`。所有间距常数统一以 DIP 定义并按 `DPI / 96` 自动缩放。
+   - **双屏独立维护 + 左停靠分支支持**：主屏与副屏（`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`）各自独立维护状态机与订阅句柄，互不干扰；支持 `task_bar_wnd_on_left` 左侧停靠保护镜像分支。
+   - **退出即彻底还原**：关闭「显示任务栏窗口」、退出 TM 或 TM 被强制结束（约 2 秒心跳超时）时，模块在 UI 线程注销 `LayoutUpdated` 事件并对所有曾接管的屏幕执行 `ClearValue`（清除 `Margin`、`MaxWidth`、`HorizontalAlignment` 及单按钮 `MaxWidth`），任务栏立即恢复纯原生状态。
 3. **Direct2D 下自定义字体解析修复（`TrafficMonitor/TaskBarDlgDrawCommon.cpp`）**
    原版 `CDWriteHelper::SetFont` 直接把任务栏 `font.name` 作为字体家族名传给 `IDWriteFactory::CreateTextFormat`。对于可变字体（Variable Font）或单文件多字重字体，GDI 枚举出的字体名称往往带有字重后缀（如 `OPPO Sans 4.0 Medium`、`OPPO Sans 4.0 SemiBold`），而 DirectWrite 中的家族名（Family Name）仅为 `OPPO Sans 4.0`，`Medium` 只是 `wght=500` 的命名实例。因此原版在 GDI 下显示正常，切到 Direct2D 后因找不到该「家族」而静默回退为系统默认字体（微软雅黑）。
    本 Fork 在创建 `TextFormat` 前先通过 `IDWriteFontCollection::FindFamilyName` 检查原名称是否为 DirectWrite 有效家族名：若是（绝大多数普通字体）则完全保持原版参数不变；若不是，则调用微软官方 `IDWriteGdiInterop::CreateFontFromLOGFONT` 将 GDI `LOGFONT` 解析为实际匹配的 `IDWriteFont`，提取其所在家族的可识别名称（再次经 `FindFamilyName` 校验）与真实字重 `GetWeight()` 传入 `CreateTextFormat`，解析失败时再回退原版参数兜底。全程仅调用系统 COM 接口，不新增任何外部依赖或链接库。任务栏窗口因切「背景透明」、GDI/D2D 切换等重建时会自动走同一修复逻辑。

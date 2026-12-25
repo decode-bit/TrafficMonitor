@@ -6,24 +6,25 @@
 //     本 DLL 不再使用 CreateRemoteThread 自加载、不在 DllMain 内自起注入线程，也不自调 InitializeXamlDiagnosticsEx。
 //     系统通过 DllGetClassObject -> IObjectWithSite::SetSite(IXamlDiagnostics*) 激活并启动工作线程。
 //
-// 设计原则（保持已验证的原生居中零干预效果，同时强化稳定性与权限兼容性）：
-//   1. 永远不修改 TaskbarFrameRepeater 的 HorizontalAlignment；稳态下不修改 Margin（首次 Clean / Restore 均 ClearValue 还原原生）。
-//   2. 永远不修改 Taskbar.TaskListButton 的 MaxWidth（仅在首次 Clean 与还原时清除历史本地值以回到原生）。
-//   3. 永远不修改外层 Taskbar.TaskbarFrame 及其背景容器（磨砂背景全宽连续无断层）。
-//   4. 只对整行按钮容器 TaskbarFrameRepeater 设置固定对称 MaxWidth 上限（全部常数统一按 DIP 定义，乘实时 DPI 缩放换算像素）：
-//      - 右对齐分支（默认：TM 在右侧，或无 TM 屏保护本屏托盘）：沿用已验收公式 MaxW_px = 2*(targetRight - pCenter) + 2*R_use。
-//      - 左对齐分支（onLeftMode：TM 停靠在任务栏左侧）：以 TM 右边缘 + 间距为左保护红线，约束对称左边缘不越过该红线。
-//      未占满时按钮按原生宽度在正中心居中全词显示；占满时交由 Windows 原生布局器一次性紧凑与恢复，无外部蠕动闭环。
-//   5. 线程与消息调度（消除超时 UAF、降低稳态开销）：
-//      - 稳态执行通过绑定在各任务栏 UI 线程上的【常驻隐藏消息窗口（HWND_MESSAGE）】以 PostMessage 异步消息派发，
-//        不再每次 SetWindowsHookEx/UnhookWindowsHookEx，也不再使用 SendMessageTimeout 阻塞等待；
-//      - 所有跨线程任务均为【堆分配 + std::shared_ptr 自持生命周期】对象：消息入队后任务对象由全局 pending 表持有，
-//        UI 线程取出后由局部 shared_ptr 持有直至 Run() 执行完毕——无论上游是否超时/返回/销毁栈帧，任务参数绝不悬空；
-//      - 仅首次创建消息窗口与定位绑定 Repeater 时使用一次性安全引导通道，参数同样以 shared_ptr 管理，且只有确认
-//        完成事件被信号通知后才读取结果（超时绝不读结果、绝不提前释放事件句柄或 COM 对象）；
-//      - 稳态不再执行 SnapshotRowItems / 视觉树遍历：仅在【输入参数变化（TM 位置/宽度/侧向/开关/任务栏矩形变化）立即投递】
-//        与【低频稳态自检（1 秒一次幂等 MaxWidth 校验）】时派发极轻量任务；任务执行防重入（inFlight 标志），不积压队列。
-//   6. 关闭任务栏窗口、关闭 win11_slot_reserve 或 TM 退出：异步投递 Restore 清除全部本地值，恢复纯原生。
+// 设计原则（未占满零属性干预 + 满溢充分利用左侧空间的原生双态自适应）：
+//   1. 永远不修改 TaskbarFrameRepeater 的 HorizontalAlignment，永远不修改单个 Taskbar.TaskListButton 的 MaxWidth。
+//   2. 永远不修改外层 Taskbar.TaskbarFrame 及其背景容器（磨砂背景全宽连续无断层）。
+//   3. 双态排布策略（作用于按钮行容器 TaskbarFrameRepeater，不触碰任何单按钮宽度与对齐）：
+//      - 【纯原生居中态（默认）】：rep 的 Margin 与 MaxWidth 均保持 ClearValue（原生初始状态），
+//        只要按钮群右边缘未逼近保护红线，其他按钮位置与宽度与退出 TM 完全一致（ΔX=0, ΔW=0）。
+//      - 【单边预留态（右边缘逼近红线时切入）】：只施加单边 Margin（右保护时仅 Margin.Right 内移，左保护时仅 Margin.Left 内移），
+//        MaxWidth 保持放开（ClearValue）；容器左边界保持 x=0 不被焊死：
+//          · 过渡区（未触发原生紧凑）：原生以略偏中的中心自然排布全词标签，右边界不越过保护红线；
+//          · 重度拥挤（触发原生紧凑）：原生紧凑模式自动左贴 x=0 并铺满至保护红线内边界，左侧空间 100% 利用，减少截字。
+//      - 状态回退带大迟滞回差（进入线与退出线相差百余像素）且确认原生已退出紧凑铺满态后才 ClearValue(Margin) 还原，
+//        临界点不来回跳变；所有位置与宽度变化均交由 Windows 原生排布器一次性动画完成，稳态不写值、无外部蠕动闭环。
+//   4. 常数统一按 DIP 定义（像素值 = DIP * scale，scale = DPI / 96.0），支持左对齐分支与多 DPI 屏幕。
+//   5. 线程与消息调度（消除超时 UAF、稳态零轮询）：
+//      - 执行通过绑定在各任务栏 UI 线程上的【常驻隐藏消息窗口（HWND_MESSAGE）】以 PostMessage 异步消息派发；
+//      - 所有跨线程任务均为【堆分配 + std::shared_ptr 自持生命周期】对象，任务参数绝不悬空；
+//      - 触发时机：【输入参数变化立即投递】 + 【rep LayoutUpdated 布局更新事件驱动（60ms 最小间隔合并去抖）】 + 【1 秒低频兜底自检】；
+//        LayoutUpdated 回调仅通过弱引用保活并投递消息，绝不直接重入修改 XAML 属性，注销由 RestoreTask 在 UI 线程完成。
+//   6. 关闭任务栏窗口、关闭 win11_slot_reserve 或 TM 退出：异步投递 Restore 注销事件并 ClearValue 全部本地值，恢复纯原生。
 
 #include <Windows.h>
 #include <oleauto.h>
@@ -67,12 +68,13 @@ namespace {
     const LONG TM_SHARED_VERSION = 5;
 
     // ---------------- 统一 DPI 缩放常数（全部以 DIP 为基准，像素值 = DIP * scale，scale = DPI / 96.0） ----------------
-    constexpr double kGapDip = 6.0;               // 安全间距（DIP）：200% 缩放 = 12px，与原已验收值一致
+    constexpr double kGapDip = 6.0;               // 保护红线与 TM / 托盘的安全间距（DIP）：200% 缩放 = 12px
     constexpr double kSysTrayFallbackDip = 469.0; // 系统托盘区兜底宽（DIP）
-    constexpr double kSysExtraDip = 57.5;         // 布局器内部右侧系统预留附加量（DIP）
-    constexpr double kSafeMarginDip = 18.0;       // R_use 安全余量（DIP）：200% 缩放 = 36px，与原已验收值一致
-    constexpr double kMinSysZoneDip = 100.0;      // R_use 下限（DIP）
-    constexpr double kMinMaxWDip = 300.0;         // 容器 MaxWidth 下限（DIP）：200% 缩放 = 600px，与原已验收值一致
+    constexpr double kSysExtraDip = 57.5;         // 原生排布器内部右侧系统预留附加量（DIP）：trayZone + 该值 = 紧凑模式内部右边界扣除量 R_true
+    constexpr double kMinSysZoneDip = 100.0;      // R_true 下限（DIP）
+    constexpr double kEnterSlackDip = 3.0;        // 切入单边预留态触发余量（DIP）：右边缘距保护红线仅余约 6px（200% 缩放）时切入
+    constexpr double kExitHystDip = 90.0;         // 切回纯原生居中态迟滞带宽（DIP）：需退至保护红线内 180px（200% 缩放）以外才还原，彻底防振荡
+    constexpr ULONGLONG kEventThrottleMs = 60;    // LayoutUpdated 事件投递最小间隔（毫秒）：动画过程平滑跟随且合并高频通知
     constexpr ULONGLONG kSteadyCheckMs = 1000;    // 稳态低频自检周期（毫秒），输入参数变化时无需等待该周期立即投递
     constexpr DWORD kWorkerLoopSleepMs = 150;     // 工作线程轻量唤醒周期（仅读共享内存整数与句柄状态，不碰 UI 线程）
 
@@ -532,7 +534,23 @@ namespace {
         std::atomic<bool> applyInFlight{false};
 
         // 仅由 UI 线程任务内读写（worker 绝不读写该字段）
-        double lastAppliedMaxWDip = -1.0;
+        double lastAppliedMaxWDip = -1.0;           // 兼容保留字段
+        bool useMarginReserve = false;              // 双态状态：false=纯原生居中态(ClearValue)，true=单边 Margin 预留态
+        Thickness origMargin{0, 0, 0, 0};           // 首次 ClearValue 后的原生 Margin
+        double lastAppliedMarginRightDip = -1.0;    // 单边预留态幂等缓存（-1 表示当前为纯原生 ClearValue）
+        double lastAppliedMarginLeftDip = -1.0;
+        std::shared_ptr<FrameworkElement> evFrame;  // 仅 UI 线程读写的事件回调保活引用（worker 不碰）
+        std::shared_ptr<FrameworkElement> evRep;    // 仅 UI 线程读写的事件回调保活引用（worker 不碰）
+        winrt::event_token layoutUpdatedToken{};    // LayoutUpdated 订阅句柄（UI 线程注册/注销）
+        std::atomic<bool> eventHookActive{false};   // 事件订阅是否有效（跨线程只读检查）
+        std::atomic<ULONGLONG> lastEventPostTick{0};// 事件投递限流时间戳（原子跨线程安全）
+        std::atomic<ULONG_PTR> hMsgWndAtomic{0};    // 消息窗口句柄的原子镜像（供非 worker 线程安全读取）
+
+        // 供 LayoutUpdated 回调（非 worker 线程）安全读取的最新目标参数（由 worker 原子写入）
+        std::atomic<double> evTargetPx{0.0};
+        std::atomic<double> evSysLeftPx{0.0};
+        std::atomic<double> evScale{1.0};
+        std::atomic<int> evMode{0};
 
         // 仅 worker 线程读写的调度缓存
         double cachedSysLeftPx = 0.0;
@@ -763,20 +781,79 @@ namespace {
         return false;
     }
 
-    // ---------------- 稳态执行任务（通过常驻消息窗口异步执行，不含任何视觉树遍历） ----------------
+    // ---------------- 稳态执行任务（常驻消息窗口异步派发 + LayoutUpdated 事件驱动，稳态零轮询） ----------------
     struct InFlightGuard {
         std::atomic<bool>& flag;
         explicit InFlightGuard(std::atomic<bool>& f) : flag(f) {}
         ~InFlightGuard() { flag.store(false); }
     };
 
-    // mode: 0 = 右侧保护（默认），1 = 左侧保护（左对齐分支，TM 在左侧）
-    static void ApplyFixedLayoutCore(BarState* bar, const FrameworkElement& frame, const FrameworkElement& rep,
+    // 在 UI 线程通过进程内 UIA 只读获取应用按钮行的最左 X 与最右 X（Taskbar.TaskListButtonAutomationPeer）
+    static bool QueryAppButtonsBounds(HWND hTray, double& outMinLeft, double& outMaxRight) {
+        outMinLeft = 0.0; outMaxRight = 0.0;
+        if (!hTray || !IsWindow(hTray)) return false;
+        RECT rcTray{};
+        if (!GetWindowRect(hTray, &rcTray)) return false;
+
+        static thread_local com_ptr<IUIAutomation> t_uia;
+        if (!t_uia) {
+            IUIAutomation* rawUia = nullptr;
+            HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&rawUia));
+            if (FAILED(hr) || !rawUia) return false;
+            t_uia.attach(rawUia);
+        }
+
+        IUIAutomationElement* pTrayEl = nullptr;
+        IUIAutomationCondition* pCond = nullptr;
+        IUIAutomationElementArray* pArr = nullptr;
+        bool ok = false;
+        VARIANT v;
+        VariantInit(&v);
+        try {
+            if (SUCCEEDED(t_uia->ElementFromHandle(hTray, &pTrayEl)) && pTrayEl) {
+                v.vt = VT_BSTR;
+                v.bstrVal = SysAllocString(L"Taskbar.TaskListButtonAutomationPeer");
+                if (SUCCEEDED(t_uia->CreatePropertyCondition(UIA_ClassNamePropertyId, v, &pCond)) && pCond &&
+                    SUCCEEDED(pTrayEl->FindAll(TreeScope_Descendants, pCond, &pArr)) && pArr) {
+                    int len = 0;
+                    pArr->get_Length(&len);
+                    double minL = 0.0, maxR = 0.0;
+                    int cnt = 0;
+                    for (int i = 0; i < len && i < 120; ++i) {
+                        IUIAutomationElement* pEl = nullptr;
+                        if (SUCCEEDED(pArr->GetElement(i, &pEl)) && pEl) {
+                            RECT rc{};
+                            if (SUCCEEDED(pEl->get_CurrentBoundingRectangle(&rc))) {
+                                if (rc.right > rc.left && rc.bottom > rc.top && rc.top >= rcTray.top - 30 && rc.left >= rcTray.left - 30) {
+                                    if (cnt == 0 || rc.left < minL) minL = static_cast<double>(rc.left);
+                                    if (cnt == 0 || rc.right > maxR) maxR = static_cast<double>(rc.right);
+                                    ++cnt;
+                                }
+                            }
+                            pEl->Release();
+                        }
+                    }
+                    if (cnt > 0) { outMinLeft = minL; outMaxRight = maxR; ok = true; }
+                }
+            }
+        } catch (...) { ok = false; }
+        if (pArr) pArr->Release();
+        if (pCond) pCond->Release();
+        if (pTrayEl) pTrayEl->Release();
+        VariantClear(&v);
+        return ok;
+    }
+
+    static void EnsureLayoutEventHook(const std::shared_ptr<BarState>& bar, const FrameworkElement& rep);
+
+    // mode: 0 = 右侧保护（TM 在右侧，或无 TM 屏保护本屏托盘），1 = 左侧保护（TM 停靠在任务栏左侧）
+    static void ApplyFixedLayoutCore(const std::shared_ptr<BarState>& bar, const FrameworkElement& frame, const FrameworkElement& rep,
         double targetBoundaryPx, double sysLeftPx, double scale, int mode) {
+        if (!bar || !rep) return;
         RECT rcTray{};
         if (!GetWindowRect(bar->hTray, &rcTray)) return;
 
-        // 1. 首次绑定：ClearValue 还原纯原生（仅一次，不遍历收集 SnapshotRowItems）
+        //   1. 首次绑定：ClearValue 还原纯原生并记录原生 Margin（仅一次，不遍历视觉树）
         if (!bar->cleanedNativeOnce.load()) {
             try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
             try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
@@ -786,46 +863,92 @@ namespace {
             for (auto& b : allBtns) {
                 try { b.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
             }
-            bar->lastAppliedMaxWDip = -1.0;   // 该字段仅 UI 线程任务内访问
+            try { bar->origMargin = rep.Margin(); } catch (...) { bar->origMargin = Thickness{0, 0, 0, 0}; }
+            bar->lastAppliedMarginRightDip = -1.0;
+            bar->lastAppliedMarginLeftDip = -1.0;
+            bar->useMarginReserve = false;
             bar->cleanedNativeOnce.store(true);
+            EnsureLayoutEventHook(bar, rep);
         }
 
-        // 2. 统一 DIP 缩放常数计算：所有像素常数 = DIP 常数 * scale
-        double pCenter = (static_cast<double>(rcTray.left) + static_cast<double>(rcTray.right)) / 2.0;
+        //   2. 统一 DIP 缩放计算原生内部右侧系统预留量 R_true_px
         double sysLeftEff = (sysLeftPx > static_cast<double>(rcTray.left) + 50.0)
             ? sysLeftPx : (static_cast<double>(rcTray.right) - kSysTrayFallbackDip * scale);
         double trayZoneW_px = DMax(0.0, static_cast<double>(rcTray.right) - sysLeftEff);
-        double R_use_px = DMax(kMinSysZoneDip * scale, trayZoneW_px + (kSysExtraDip - kSafeMarginDip) * scale);
+        double R_true_px = DMax(kMinSysZoneDip * scale, trayZoneW_px + kSysExtraDip * scale);
 
-        double safeMaxWDip = 0.0;
+        double minAppLeft = 0.0, maxAppRight = 0.0;
+        bool hasBounds = QueryAppButtonsBounds(bar->hTray, minAppLeft, maxAppRight);
+
+        //   3. 双态状态机迁移（带物理迟滞回差与紧凑态确认，避免临界点乒乓切换）
+        double mRightTargetDip = bar->origMargin.Right;
+        double mLeftTargetDip = bar->origMargin.Left;
+
         if (mode == 1) {
-            // 左对齐分支（onLeftMode：TM 停靠左侧）：targetBoundaryPx 为 TM 右边缘 + 间距的左红线
-            // 对称容器左边缘 = pCenter - MaxW/2 >= targetLeftPx → MaxW <= 2*(pCenter - targetLeftPx)
-            double W_left_px = 2.0 * (pCenter - targetBoundaryPx);
-            // 同时保护右侧系统托盘不被向右扩展的紧凑布局挤压
-            double rightRedPx = sysLeftEff - kGapDip * scale;
-            double W_right_px = 2.0 * (rightRedPx - pCenter) + 2.0 * R_use_px;
-            double W_rep_px = DMax(kMinMaxWDip * scale, DMin(W_left_px, W_right_px));
-            safeMaxWDip = W_rep_px / scale;
+            // 左保护：左保护红线 targetBoundaryPx 为 TM 右边缘 + 间距；单边 Margin.Left 将紧凑左贴边界内移至红线处
+            double mLeftAddPx = DMax(0.0, targetBoundaryPx - static_cast<double>(rcTray.left));
+            mLeftTargetDip = bar->origMargin.Left + mLeftAddPx / scale;
+            if (!bar->useMarginReserve) {
+                if (hasBounds && minAppLeft <= targetBoundaryPx + kEnterSlackDip * scale) {
+                    bar->useMarginReserve = true;
+                }
+            } else {
+                bool notCompactSpread = hasBounds && (maxAppRight < static_cast<double>(rcTray.right) - R_true_px - 20.0 * scale);
+                if (hasBounds && notCompactSpread && minAppLeft > targetBoundaryPx + kExitHystDip * scale) {
+                    bar->useMarginReserve = false;
+                }
+            }
         } else {
-            // 右侧分支（默认，保持已验收黄金公式）
-            double W_rep_px = DMax(kMinMaxWDip * scale, 2.0 * (targetBoundaryPx - pCenter) + 2.0 * R_use_px);
-            safeMaxWDip = W_rep_px / scale;
+            // 右侧保护（默认，含无 TM 屏保护本屏托盘）：红线 targetBoundaryPx 为保护左边界
+            double mRightAddPx = DMax(0.0, (static_cast<double>(rcTray.right) - R_true_px) - targetBoundaryPx);
+            mRightTargetDip = bar->origMargin.Right + mRightAddPx / scale;
+            if (!bar->useMarginReserve) {
+                if (hasBounds && maxAppRight >= targetBoundaryPx - kEnterSlackDip * scale) {
+                    bar->useMarginReserve = true;
+                }
+            } else {
+                double minLeftNotCompactPx = static_cast<double>(rcTray.left) + 200.0 * scale;
+                bool notCompactSpread = hasBounds && (minAppLeft > minLeftNotCompactPx);
+                if (hasBounds && notCompactSpread && maxAppRight < targetBoundaryPx - kExitHystDip * scale) {
+                    bar->useMarginReserve = false;
+                }
+            }
         }
 
-        // 3. 幂等写入：值未变且未被外部重置时绝不调用 setter，动画 100% 交给原生
-        bool needWrite = false;
-        double curMaxW = (std::numeric_limits<double>::infinity)();
-        try { curMaxW = rep.MaxWidth(); } catch (...) {}
-        if (bar->lastAppliedMaxWDip < 0.0) {
-            needWrite = true;
-        } else if (std::isinf(curMaxW) || std::abs(curMaxW - safeMaxWDip) > 0.25) {
-            needWrite = true;
-        }
-        if (needWrite) {
-            try { rep.MaxWidth(safeMaxWDip); } catch (...) {}
-            bar->lastAppliedMaxWDip = safeMaxWDip;
-        }
+        //   4. 幂等写入：MaxWidth 永远保持 ClearValue；Margin 仅在状态或目标值变化时写一次，动画 100% 交给原生
+        try {
+            double curMaxW = rep.MaxWidth();
+            if (!std::isinf(curMaxW)) {
+                rep.ClearValue(FrameworkElement::MaxWidthProperty());
+            }
+        } catch (...) {}
+
+        try {
+            if (bar->useMarginReserve) {
+                if (mode == 1) {
+                    double curL = mLeftTargetDip;
+                    try { curL = rep.Margin().Left; } catch (...) {}
+                    if (bar->lastAppliedMarginLeftDip < 0.0 || std::abs(curL - mLeftTargetDip) > 0.25) {
+                        rep.Margin(Thickness(mLeftTargetDip, bar->origMargin.Top, bar->origMargin.Right, bar->origMargin.Bottom));
+                    }
+                    bar->lastAppliedMarginLeftDip = mLeftTargetDip;
+                } else {
+                    double curR = mRightTargetDip;
+                    try { curR = rep.Margin().Right; } catch (...) {}
+                    if (bar->lastAppliedMarginRightDip < 0.0 || std::abs(curR - mRightTargetDip) > 0.25) {
+                        rep.Margin(Thickness(bar->origMargin.Left, bar->origMargin.Top, mRightTargetDip, bar->origMargin.Bottom));
+                    }
+                    bar->lastAppliedMarginRightDip = mRightTargetDip;
+                }
+            } else {
+                if (bar->lastAppliedMarginRightDip >= 0.0 || bar->lastAppliedMarginLeftDip >= 0.0) {
+                    rep.ClearValue(FrameworkElement::MarginProperty());
+                    bar->lastAppliedMarginRightDip = -1.0;
+                    bar->lastAppliedMarginLeftDip = -1.0;
+                }
+            }
+        } catch (...) {}
+
         bar->applied.store(true);
     }
 
@@ -859,13 +982,52 @@ namespace {
                 return;
             }
             try {
-                ApplyFixedLayoutCore(bar.get(), *frame, *rep, targetBoundaryPx, sysLeftPx, scale, mode);
+                ApplyFixedLayoutCore(bar, *frame, *rep, targetBoundaryPx, sysLeftPx, scale, mode);
             } catch (...) {
                 bar->applied.store(false);
                 bar->frameDead.store(true);
             }
         }
     };
+
+    // LayoutUpdated 事件回调：只在 UI 线程投递 PostMessage 异步任务，绝不直接改 XAML 属性；60ms 最小间隔合并去抖
+    static void EnsureLayoutEventHook(const std::shared_ptr<BarState>& bar, const FrameworkElement& rep) {
+        if (!bar || !rep || bar->eventHookActive.load()) return;
+        try {
+            std::weak_ptr<BarState> weakBar = bar;
+            bar->evFrame = bar->frame;
+            bar->evRep = bar->rep;
+            auto handler = winrt::Windows::Foundation::EventHandler<winrt::Windows::Foundation::IInspectable>(
+                [weakBar](winrt::Windows::Foundation::IInspectable const&, winrt::Windows::Foundation::IInspectable const&) {
+                    auto sb = weakBar.lock();
+                    if (!sb || !sb->eventHookActive.load() || sb->applyInFlight.load()) return;
+                    HWND hMsg = reinterpret_cast<HWND>(sb->hMsgWndAtomic.load());
+                    if (!hMsg || !IsWindow(hMsg)) return;
+                    if (!sb->evRep || !*(sb->evRep) || !sb->evFrame || !*(sb->evFrame)) return;
+
+                    ULONGLONG nowT = GetTickCount64();
+                    ULONGLONG lastT = sb->lastEventPostTick.load();
+                    if (lastT != 0 && nowT - lastT < kEventThrottleMs) return;
+                    if (!sb->lastEventPostTick.compare_exchange_strong(lastT, nowT)) return;
+
+                    double tPx = sb->evTargetPx.load();
+                    double sPx = sb->evSysLeftPx.load();
+                    double sc = sb->evScale.load();
+                    int md = sb->evMode.load();
+                    if (tPx <= 0.0 || sc <= 0.0) return;
+
+                    auto task = std::make_shared<ApplyTask>(sb, sb->evFrame, sb->evRep, tPx, sPx, sc, md);
+                    sb->applyInFlight.store(true);
+                    if (!PostTaskAsync(hMsg, task)) {
+                        sb->applyInFlight.store(false);
+                    }
+                });
+            bar->layoutUpdatedToken = rep.LayoutUpdated(handler);
+            bar->eventHookActive.store(true);
+        } catch (...) {
+            bar->eventHookActive.store(false);
+        }
+    }
 
     class RestoreTask : public ITask {
     public:
@@ -882,6 +1044,17 @@ namespace {
             bool expected = false;
             if (!finished.compare_exchange_strong(expected, true)) return; // 防重复执行
             try {
+                if (bar && rep && *rep) {
+                    if (bar->eventHookActive.exchange(false)) {
+                        try { if (bar->layoutUpdatedToken.value != 0) (*rep).LayoutUpdated(bar->layoutUpdatedToken); } catch (...) {}
+                        bar->layoutUpdatedToken = winrt::event_token{};
+                    }
+                    bar->evFrame = nullptr;
+                    bar->evRep = nullptr;
+                    bar->useMarginReserve = false;
+                    bar->lastAppliedMarginRightDip = -1.0;
+                    bar->lastAppliedMarginLeftDip = -1.0;
+                }
                 if (rep && *rep) {
                     try { (*rep).ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
                     try { (*rep).ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
@@ -1020,6 +1193,7 @@ namespace {
         if (!bar) return false;
         if (bar->hMsgWnd && IsWindow(bar->hMsgWnd)) return true;
         bar->hMsgWnd = nullptr;
+        bar->hMsgWndAtomic.store(0);
         if (nowTick - bar->lastMsgWndTryTick < 1000 && bar->lastMsgWndTryTick != 0) return false;
         bar->lastMsgWndTryTick = nowTick;
 
@@ -1030,6 +1204,7 @@ namespace {
         }, 5000);
         if (ok && res->hwnd && IsWindow(res->hwnd)) {
             bar->hMsgWnd = res->hwnd;
+            bar->hMsgWndAtomic.store(reinterpret_cast<ULONG_PTR>(res->hwnd));
             return true;
         }
         return false;
@@ -1193,6 +1368,10 @@ namespace {
                     || bar->lastPostedTrayRect.bottom != rcTray.bottom;
                 bool steadyDue = (nowTick - bar->lastPostApplyTick >= kSteadyCheckMs);
 
+                bar->evTargetPx.store(targetBoundaryPx);
+                bar->evSysLeftPx.store(sysLeftPx);
+                bar->evScale.store(scale);
+                bar->evMode.store(mode);
                 if ((neverApplied || inputChanged || steadyDue) && !bar->applyInFlight.load()) {
                     auto task = std::make_shared<ApplyTask>(bar, bar->frame, bar->rep,
                         targetBoundaryPx, sysLeftPx, scale, mode);
@@ -1206,6 +1385,10 @@ namespace {
                         bar->lastPostedSysLeftPx = sysLeftPx;
                         bar->lastPostedTrayRect = rcTray;
                         bar->lastPostApplyTick = nowTick;
+                        bar->evTargetPx.store(targetBoundaryPx);
+                        bar->evSysLeftPx.store(sysLeftPx);
+                        bar->evScale.store(scale);
+                        bar->evMode.store(mode);
                         if (isTmBar) {
                             InterlockedExchange(&sh->slotLeftScreen, static_cast<LONG>(std::llround(targetBoundaryPx)));
                             InterlockedExchange(&sh->slotTrayLeft, static_cast<LONG>(std::llround(sysLeftPx)));
