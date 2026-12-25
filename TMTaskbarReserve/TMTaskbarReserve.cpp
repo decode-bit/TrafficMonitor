@@ -668,6 +668,9 @@ static bool g_cleanedBtnCapsOnce = false;
         return false;
     }
 
+    static double DMax(double a, double b) { return (a > b) ? a : b; }
+    static double DMin(double a, double b) { return (a < b) ? a : b; }
+
     // worker 线程调用：通过 UIA 读取该任务栏右侧系统区（SystemTray.* 按钮：托盘箭头/图标/输入法/网络音量/时钟）
     // 最左侧元素的真实屏幕左边缘 X，作为无 TM 屏的右边界硬保护线。要求单个元素宽 <= 400px 以排除全宽面板容器。
     static double QueryTraySystemLeftPx(HWND hTray) {
@@ -688,7 +691,7 @@ static bool g_cleanedBtnCapsOnce = false;
                 VARIANT v;
                 VariantInit(&v);
                 v.vt = VT_I4;
-                v.lVal = UIA_ControlType_Button;
+                v.lVal = 50000; // UIA_ButtonControlTypeId (Button)
                 if (SUCCEEDED(s_pUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &pCond)) && pCond) {
                     if (SUCCEEDED(pTrayEl->FindAll(TreeScope_Descendants, pCond, &pArr)) && pArr) {
                         int len = 0;
@@ -792,9 +795,9 @@ static bool g_cleanedBtnCapsOnce = false;
                 targetHA = HorizontalAlignment::Right;
                 mLDip = 4.0; // 左边界最小保留 8px(200%缩放) 呼吸边距，右边缘不受此影响
                 mRDip = (pr - targetRightPx) / scale + bar->marginFixDip;
-                mRDip = std::max(-150.0, std::min(mRDip, pw / scale - 100.0));
+                mRDip = DMax(-150.0, DMin(mRDip, pw / scale - 100.0));
                 double maxWPx = (targetRightPx - (pl + mLDip * scale));
-                maxWDip = std::max(200.0, std::min(2400.0, maxWPx / scale));
+                maxWDip = DMax(200.0, DMin(2400.0, maxWPx / scale));
             } else {
                 // 无 TM 屏：保持屏幕正中心居中，用对称左右 Margin 圈定区间，右边界不超过托盘/时钟前 12px
                 targetHA = HorizontalAlignment::Center;
@@ -802,10 +805,10 @@ static bool g_cleanedBtnCapsOnce = false;
                 double halfSpan = targetRightPx - pCenter;
                 if (halfSpan < 300.0) halfSpan = 300.0;
                 double mPx = (pw / 2.0) - halfSpan;
-                mLDip = std::max(0.0, mPx / scale + bar->marginCenterFixDip);
+                mLDip = DMax(0.0, mPx / scale + bar->marginCenterFixDip);
                 mRDip = mLDip;
                 double availPx = pw - (mLDip + mRDip) * scale;
-                maxWDip = std::max(200.0, std::min(2400.0, availPx / scale));
+                maxWDip = DMax(200.0, DMin(2400.0, availPx / scale));
             }
 
             // 3. 幂等写入固定参数：值未变化绝不调用 setter，稳态零属性写入，把动画 100% 交给原生布局器
@@ -857,7 +860,7 @@ static bool g_cleanedBtnCapsOnce = false;
                         if (ap->isTmBar) {
                             // 右对齐下 Margin.Right 越大右边缘越左移：目标右移 errPx 则 Margin.Right 减去 errPx
                             bar->marginFixDip -= errPx / scale;
-                            bar->marginFixDip = std::max(-150.0, std::min(bar->marginFixDip, pw / scale));
+                            bar->marginFixDip = DMax(-150.0, DMin(bar->marginFixDip, pw / scale));
                             nm.Right = static_cast<float>(nm.Right - errPx / scale);
                         } else {
                             // 对称 Margin 两侧同时加 delta 会让区间右边界左移 delta*scale：目标右移 errPx 则两侧各减 errPx
@@ -920,6 +923,14 @@ static bool g_cleanedBtnCapsOnce = false;
         g_rep = nullptr;
     }
 
+    struct WorkerCtx {
+        HANDLE hTmProc = nullptr;
+        DWORD cachedTmPid = 0;
+        LONG lastTmHb = -1;
+        ULONGLONG lastTmHbTick = 0;
+        ULONGLONG lastLocateFailTick = 0;
+    };
+
     struct EnumTrayCtx {
         DWORD pid;
         std::vector<HWND>* out;
@@ -958,7 +969,7 @@ static bool g_cleanedBtnCapsOnce = false;
     }
 
     static void WorkerOneStep(SharedMemClient* shm, WorkerCtx* ctx) {
-        __try {
+        try {
             HWND hTrayNow = FindWindowW(L"Shell_TrayWnd", nullptr);
             DWORD curTrayPid = 0;
             if (hTrayNow) GetWindowThreadProcessId(hTrayNow, &curTrayPid);
@@ -1119,7 +1130,7 @@ static bool g_cleanedBtnCapsOnce = false;
 
             g_appliedAtomic.store(anyApplied);
             InterlockedExchange(&sh->dllStatus, (tmBarApplied || anyApplied) ? 2 : 4);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {}
+        } catch (...) {}
     }
 
     static DWORD WINAPI ReserveWorkerThread(LPVOID) {
