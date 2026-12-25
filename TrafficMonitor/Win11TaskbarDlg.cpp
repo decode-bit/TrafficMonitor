@@ -222,21 +222,11 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
     m_last_notify_width = m_rcNotify.Width();
     m_last_start_pos = m_rcStart.left;
 
-    // 原生槽位预留：通知模块把目标任务栏的按钮排布右边界收在 TM 窗口左侧，
-    // 不修改系统任务栏合并设置、不精简也不隐藏本窗口内容。config.ini [config] win11_slot_reserve=0 可关闭。
-    static ULONGLONG s_cfgReadTick = 0;
-    static bool s_cfgEnable = true;
-    ULONGLONG nowTick = ::GetTickCount64();
-    if (nowTick - s_cfgReadTick > 2000 || s_cfgReadTick == 0)
-    {
-        s_cfgReadTick = nowTick;
-        wchar_t iniPath[MAX_PATH] = {};
-        ::GetModuleFileNameW(nullptr, iniPath, MAX_PATH);
-        wchar_t* slash = wcsrchr(iniPath, L'\\');
-        if (slash) wcscpy_s(slash + 1, MAX_PATH - static_cast<size_t>(slash + 1 - iniPath), L"config.ini");
-        s_cfgEnable = (::GetPrivateProfileIntW(L"config", L"win11_slot_reserve", 1, iniPath) != 0);
-    }
-    m_slotReserve.Sync(s_cfgEnable && !onLeftMode, m_hWnd, m_hTaskbar);
+    // 原生槽位预留：通知模块按 TM 实际停靠侧保护任务栏排布，不修改系统任务栏合并设置、不精简也不隐藏本窗口内容。
+    // win11_slot_reserve 已接入项目原生 LoadConfig / SaveConfig（theApp.m_config_path，兼容便携模式与 AppData 模式）。
+    // onLeftMode（TM 停靠在任务栏左侧）同样走预留模块，由模块内部的左对齐分支计算保护红线。
+    bool slotReserveEnable = theApp.m_cfg_data.win11_slot_reserve;
+    m_slotReserve.Sync(slotReserveEnable, m_hWnd, m_hTaskbar, onLeftMode);
 }
 
 void CWin11TaskbarDlg::InitTaskbarWnd()

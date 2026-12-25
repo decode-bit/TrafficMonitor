@@ -58,19 +58,23 @@ Close TrafficMonitor, edit `config.ini` under `[config]`, and set:
 win11_slot_reserve = 0
 ```
 
-Save and restart TrafficMonitor (`1` is the default, enabled).
+Save and restart TrafficMonitor (`1`/`true` is default enabled; `0`/`false` disables it).
+
+This option is integrated into TrafficMonitor's native `LoadConfig` / `SaveConfig` pipeline: portable mode reads and writes `config.ini` beside the executable, while non-portable (AppData) mode uses `%APPDATA%\TrafficMonitor\config.ini` without cross-path interference. Always edit `config.ini` **while TrafficMonitor is closed**, so `SaveConfig` does not overwrite your edit on exit.
 
 ## How It Works (For Developers)
 
 1. **Reliable Win11 Taskbar Detection (`TrafficMonitor/TrafficMonitor.cpp`)**: On newer Windows 11 builds, `FindWindowExW` fails to find `Windows.UI.Composition.DesktopWindowContentBridge` even though it exists as a direct child of `Shell_TrayWnd`. When `FindWindowExW` fails, we enumerate direct child windows with `GetWindow` + `GetClassNameW` so the Win11 branch (`CWin11TaskbarDlg`) is reliably selected.
 2. **Native Layout Slot Reservation (`TrafficMonitor/Win11SlotReserve.cpp` + `TMTaskbarReserve/TMTaskbarReserve.cpp`)**:
-   - A lightweight companion DLL placed alongside `TrafficMonitor.exe` is loaded into `explorer.exe` automatically and communicates over shared memory (with bidirectional heartbeat watchdog). The main app keeps its own window pinned next to the system tray / clock (16px gap on secondary displays) and reports its real screen left edge `tmLeftPx` to the module.
+   - **External XAML diagnostics loading (no `CreateRemoteThread`)**: Instead of remote-thread injection, the main executable calls the Windows built-in `InitializeXamlDiagnosticsEx` entry point directly from a background thread (using the system's own `VisualDiagConnection1` connection name) to ask `explorer.exe` to load the companion COM TAP DLL `TMTaskbarReserve.dll` placed beside `TrafficMonitor.exe` (the DLL itself is a pure COM in-process handler exporting `DllGetClassObject`, with zero self-injection). Coordinates and taskbar handles are shared over a named file mapping with bidirectional heartbeat watchdog.
+   - **UAC elevation safe (Standard build run as administrator)**: The shared memory mapping is created with `SECURITY_ATTRIBUTES` and an SDDL security descriptor carrying a Medium integrity label, so a Medium IL `explorer.exe` and its in-process module can open and read/write it even when the Standard build runs elevated at High IL—slot reservation keeps working instead of failing on permissions.
    - Via the public XAML diagnostics API, the module sets **only a single fixed symmetric `MaxWidth` cap** on the button container `TaskbarFrameRepeater`. It leaves alignment (`Stretch`), `Margin`, `TaskbarFrame` outer width (so acrylic background stays full-width and seamless), and every individual `Taskbar.TaskListButton.MaxWidth` **completely untouched**, and never modifies registry combine settings.
    - **Zero perceptual impact on a non-full taskbar (`ΔX=0, ΔW=0`)**: Win11's `TaskbarCollapsibleLayout` reserves an internal right-side system allowance `R` from the container's right edge and clamps the button row to `min(nativeRight, repRight - R)`. By setting pixel `MaxWidth = 2*(targetRight - screenCenter) + 2*R_safe`, the container's effective inner right boundary lands exactly inside the safety line `targetRight` (12px before TM's left edge, plus a conservative margin). Whenever native buttons already fit inside that line (taskbar not full), they stay at their exact native centered positions and full-text widths—byte-for-byte identical to having no TM running at all.
    - **Native one-shot animations, never feedback-loop creep**: `MaxWidth` is written idempotently (on initial binding, when TM's slot position changes, or if external XAML refreshes reset it back to infinity). In steady state **no setter is ever called**, so compacting and restoring animations are 100% owned by Windows' native layout engine—no step-by-step crawling or bouncing.
-   - **"Background transparent" toggle never regresses**: Changing transparency recreates TM's taskbar window (`CloseTaskBarWnd` / `OpenTaskBarWnd`). Because our layout formula depends only on real-time `tmLeftPx` and screen geometry (never on a fragile sampled button baseline offset) and self-heals any external `MaxWidth` reset within 250ms, toggling transparency never causes overlap.
+   - **"Background transparent" toggle never regresses**: Changing transparency recreates TM's taskbar window (`CloseTaskBarWnd` / `OpenTaskBarWnd`). Because our layout formula depends only on real-time `tmLeftPx` and screen geometry (never on a fragile sampled button baseline offset) and self-heals any external `MaxWidth` reset via a low-frequency 1-second steady-state check (plus immediate dispatch on input changes), toggling transparency never causes overlap.
    - **Dual-monitor aware**: The same formula applies to primary and secondary taskbars (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`). A display without TM computes a `MaxWidth` >= its own screen width, naturally degrading to pure native centering; secondary buttons never get pushed to the far left or ellipsized when unneeded.
-   - On normal exit, window close, or forced termination (~2s heartbeat timeout), a watchdog calls `ClearValue` on `MaxWidth` for every touched taskbar so native XAML bindings and centering take over cleanly.
+   - **Dedicated UI-thread dispatch & memory safety**: All XAML property mutations are posted asynchronously (`PostMessage`) to a persistent per-taskbar message window owned by the target UI thread, with parameters lifetime-managed by `std::shared_ptr`—eliminating use-after-free risks from cross-thread timeouts. Steady state does not enumerate `SnapshotRowItems` on every tick, and all spacing/margin constants are expressed in DIPs scaled by `DPI / 96`.
+   - On normal exit, window close, or forced termination (watchdog timeout), the module calls `ClearValue` on `MaxWidth` for every touched taskbar so native XAML bindings and centering take over cleanly.
 
 
 3. **Direct2D Custom Font Resolution Fix (`TrafficMonitor/TaskBarDlgDrawCommon.cpp`)**:
@@ -79,7 +83,7 @@ Save and restart TrafficMonitor (`1` is the default, enabled).
 
 ## Known Limitations
 
-- Slot reservation activates when the taskbar window is positioned on the **right side (next to the notification area)**. Left-side taskbar mode automatically disables reservation to avoid interference.
+- **Both right-side and left-side docking are supported**: By default TM docks on the right (next to the notification area). When "taskbar window on left" is enabled (`task_bar_wnd_on_left = true` with a center-aligned system taskbar), TM docks on the left and the module automatically switches to its left-side protection branch (left safety line = TM right edge + gap, while also guarding the system tray on the right).
 - As long as the taskbar is not full (native buttons fit inside the safety line before TM), button positions and label widths remain 100% native. Only when opening enough windows to physically collide with TrafficMonitor does Windows' native compact layout shorten labels to prevent overlap.
 
 ## Contributing & Upstream Credit

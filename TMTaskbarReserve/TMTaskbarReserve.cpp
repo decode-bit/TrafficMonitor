@@ -1,24 +1,29 @@
 ﻿// TMTaskbarReserve.cpp
-// 随 TrafficMonitor 同目录分发的 Windows 11 任务栏原生最小干预槽位预留模块（原生居中·未占满零干预版）。
+// 随 TrafficMonitor 同目录分发的 Windows 11 任务栏原生最小干预槽位预留模块（TAP 提供程序）。
 //
-// 设计原则（把 TM 当作安静的常驻邻居，绝不破坏 Windows 原生任务栏细节与布局）：
-//   1. 永远不修改 TaskbarFrameRepeater 的 Margin 和 HorizontalAlignment（保持 ClearValue 后的系统原生居中）。
-//   2. 永远不修改任何 Taskbar.TaskListButton 的 MaxWidth（保持系统原生宽松上限，未占满时 100% 原生全词显示）。
+// 加载方式（本次重构）：
+//   - 由外部进程（TrafficMonitor.exe）直接调用系统导出 InitializeXamlDiagnosticsEx 将本 DLL 作为 TAP 加载进 explorer；
+//     本 DLL 不再使用 CreateRemoteThread 自加载、不在 DllMain 内自起注入线程，也不自调 InitializeXamlDiagnosticsEx。
+//     系统通过 DllGetClassObject -> IObjectWithSite::SetSite(IXamlDiagnostics*) 激活并启动工作线程。
+//
+// 设计原则（保持已验证的原生居中零干预效果，同时强化稳定性与权限兼容性）：
+//   1. 永远不修改 TaskbarFrameRepeater 的 HorizontalAlignment；稳态下不修改 Margin（首次 Clean / Restore 均 ClearValue 还原原生）。
+//   2. 永远不修改 Taskbar.TaskListButton 的 MaxWidth（仅在首次 Clean 与还原时清除历史本地值以回到原生）。
 //   3. 永远不修改外层 Taskbar.TaskbarFrame 及其背景容器（磨砂背景全宽连续无断层）。
-//   4. 只对整行按钮容器 TaskbarFrameRepeater 设置一个【固定不变的对称安全 MaxWidth 上限】：
-//      - 有 TM 屏：对称半宽 = (TM 左边缘 - 12px) - 原生居中中心，故 MaxWidth = 2 * 对称半宽。
-//      - 无 TM 屏：对称半宽 = (本屏托盘/时钟最左元素左边缘 - 12px) - 原生居中中心。
-//      当按钮群自然总宽小于该上限时（任务栏未占满），容器按内容自然宽度收缩并在正中心居中，
-//      与退出 TM 后的原生状态完全一致（其他按钮位置、宽度、标签零影响）。
-//      只有当按钮多到自然总宽会越过右红线时，容器宽度才被该固定上限约束，内部由 Windows 原生
-//      TaskbarCollapsibleLayout 按系统原生档位自行收纳，右边缘绝不越过 TM / 托盘 / 时钟前 12px 安全线。
-//   5. 双屏同时受管、幂等写入：稳态下 MaxWidth 数值不变则绝不调用 setter，属性写入趋近于零，
-//      窗口开关、收紧与恢复动画 100% 由 Windows 原生布局器一次完成，无外部蠕动闭环。
-//   6. 关闭任务栏窗口、关闭配置或 TM 退出：对全部受管任务栏 ClearValue 清除全部本地值，恢复纯原生。
-//
-// 安全与还原：
-//   - 所有 XAML 属性读写均通过 WH_CALLWNDPROC + SendMessageTimeout 封送到各任务栏 UI 线程执行；
-//   - 不修改任何注册表项（TaskbarGlomLevel、TaskbarAl 等一概不碰）。
+//   4. 只对整行按钮容器 TaskbarFrameRepeater 设置固定对称 MaxWidth 上限（全部常数统一按 DIP 定义，乘实时 DPI 缩放换算像素）：
+//      - 右对齐分支（默认：TM 在右侧，或无 TM 屏保护本屏托盘）：沿用已验收公式 MaxW_px = 2*(targetRight - pCenter) + 2*R_use。
+//      - 左对齐分支（onLeftMode：TM 停靠在任务栏左侧）：以 TM 右边缘 + 间距为左保护红线，约束对称左边缘不越过该红线。
+//      未占满时按钮按原生宽度在正中心居中全词显示；占满时交由 Windows 原生布局器一次性紧凑与恢复，无外部蠕动闭环。
+//   5. 线程与消息调度（消除超时 UAF、降低稳态开销）：
+//      - 稳态执行通过绑定在各任务栏 UI 线程上的【常驻隐藏消息窗口（HWND_MESSAGE）】以 PostMessage 异步消息派发，
+//        不再每次 SetWindowsHookEx/UnhookWindowsHookEx，也不再使用 SendMessageTimeout 阻塞等待；
+//      - 所有跨线程任务均为【堆分配 + std::shared_ptr 自持生命周期】对象：消息入队后任务对象由全局 pending 表持有，
+//        UI 线程取出后由局部 shared_ptr 持有直至 Run() 执行完毕——无论上游是否超时/返回/销毁栈帧，任务参数绝不悬空；
+//      - 仅首次创建消息窗口与定位绑定 Repeater 时使用一次性安全引导通道，参数同样以 shared_ptr 管理，且只有确认
+//        完成事件被信号通知后才读取结果（超时绝不读结果、绝不提前释放事件句柄或 COM 对象）；
+//      - 稳态不再执行 SnapshotRowItems / 视觉树遍历：仅在【输入参数变化（TM 位置/宽度/侧向/开关/任务栏矩形变化）立即投递】
+//        与【低频稳态自检（1 秒一次幂等 MaxWidth 校验）】时派发极轻量任务；任务执行防重入（inFlight 标志），不积压队列。
+//   6. 关闭任务栏窗口、关闭 win11_slot_reserve 或 TM 退出：异步投递 Restore 清除全部本地值，恢复纯原生。
 
 #include <Windows.h>
 #include <oleauto.h>
@@ -39,14 +44,17 @@
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <functional>
+#include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
-#include <map>
-#include <atomic>
-#include <cmath>
-#include <limits>
 
 using namespace winrt;
 using namespace winrt::Windows::UI::Xaml;
@@ -56,7 +64,17 @@ namespace {
         {0xb4e29a10, 0x6f3c, 0x4a5d, {0x9e, 0x12, 0x3c, 0x7a, 0x8b, 0x9d, 0x0e, 0x5f}};
 
     const LONG TM_SHARED_MAGIC = 0x54524D53;
-    const LONG TM_SHARED_VERSION = 3;
+    const LONG TM_SHARED_VERSION = 5;
+
+    // ---------------- 统一 DPI 缩放常数（全部以 DIP 为基准，像素值 = DIP * scale，scale = DPI / 96.0） ----------------
+    constexpr double kGapDip = 6.0;               // 安全间距（DIP）：200% 缩放 = 12px，与原已验收值一致
+    constexpr double kSysTrayFallbackDip = 469.0; // 系统托盘区兜底宽（DIP）
+    constexpr double kSysExtraDip = 57.5;         // 布局器内部右侧系统预留附加量（DIP）
+    constexpr double kSafeMarginDip = 18.0;       // R_use 安全余量（DIP）：200% 缩放 = 36px，与原已验收值一致
+    constexpr double kMinSysZoneDip = 100.0;      // R_use 下限（DIP）
+    constexpr double kMinMaxWDip = 300.0;         // 容器 MaxWidth 下限（DIP）：200% 缩放 = 600px，与原已验收值一致
+    constexpr ULONGLONG kSteadyCheckMs = 1000;    // 稳态低频自检周期（毫秒），输入参数变化时无需等待该周期立即投递
+    constexpr DWORD kWorkerLoopSleepMs = 150;     // 工作线程轻量唤醒周期（仅读共享内存整数与句柄状态，不碰 UI 线程）
 
 #pragma pack(push, 4)
     struct TMReserveShared {
@@ -64,9 +82,9 @@ namespace {
         volatile LONG version;
         volatile LONG explorerPid;
         volatile LONG dllHeartbeat;
-        volatile LONG dllStatus;         // 0=初始化 1=已连接待命 2=预留生效中 3=已还原/停用 4=定位或重试中
-        volatile LONG slotLeftScreen;    // 诊断输出：当前按钮群最右边缘屏幕 X
-        volatile LONG slotTrayLeft;      // 诊断输出：托盘左边缘屏幕像素
+        volatile LONG dllStatus;         // 0=初始化 1=待命 2=预留生效中 3=已还原/停用 4=定位或重试中
+        volatile LONG slotLeftScreen;    // 诊断输出：当前保护目标边界屏幕 X
+        volatile LONG slotTrayLeft;      // 诊断输出：系统托盘左边缘屏幕像素
         volatile LONG tmLeftPx;          // 主程序写入：TM 窗口屏幕绝对左边缘 X（像素）
         volatile LONG tmTopPx;           // 主程序写入：TM 窗口屏幕绝对上边缘 Y（像素）
 
@@ -76,10 +94,29 @@ namespace {
         volatile LONG tmHeartbeat;       // 主程序写入：主程序心跳
         volatile LONG taskbarHwndLo;     // 主程序写入：目标任务栏窗口句柄低 32 位
         volatile LONG taskbarHwndHi;     // 主程序写入：目标任务栏窗口句柄高 32 位
+        volatile LONG slotSide;          // 主程序写入：0 = TM 在右侧（默认），1 = TM 在左侧（左对齐分支）
+
     };
 #pragma pack(pop)
 
     static HMODULE g_hModule = nullptr;
+    static com_ptr<IXamlDiagnostics> g_diag = nullptr;
+    static std::atomic<int> g_restoreOutstanding{0};
+
+    // RAII 内核句柄封装，配合 shared_ptr 跨线程安全共享生命周期（杜绝提前 CloseHandle 与句柄值复用）
+    struct HandleHolder {
+        HANDLE h = nullptr;
+        explicit HandleHolder(HANDLE v) : h(v) {}
+        ~HandleHolder() { if (h) CloseHandle(h); }
+        HandleHolder(const HandleHolder&) = delete;
+        HandleHolder& operator=(const HandleHolder&) = delete;
+    };
+    using SharedHandle = std::shared_ptr<HandleHolder>;
+
+    static SharedHandle NewEventHandle() {
+        HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return std::make_shared<HandleHolder>(h);
+    }
 
     struct SharedMemClient {
         HANDLE hMap = nullptr;
@@ -89,10 +126,11 @@ namespace {
             if (p) return true;
             DWORD sid = 0;
             ProcessIdToSessionId(GetCurrentProcessId(), &sid);
-            std::wstring name = L"Local\\TMReserveShared_v3_S" + std::to_wstring(sid);
-            hMap = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name.c_str());
+            std::wstring name = L"Local\\TMReserveShared_v5_S" + std::to_wstring(sid);
+            // 仅需读写权限，配合外部 SECURITY_ATTRIBUTES（DACL 含 Everyone + Medium IL 标签），兼容 Medium/High IL
+            hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name.c_str());
             if (!hMap) return false;
-            p = reinterpret_cast<TMReserveShared*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(TMReserveShared)));
+            p = reinterpret_cast<TMReserveShared*>(MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(TMReserveShared)));
             if (!p) { CloseHandle(hMap); hMap = nullptr; return false; }
             return true;
         }
@@ -102,89 +140,221 @@ namespace {
         }
     };
 
-    // ---------------- 安全的 UI 线程同步投递 ----------------
-    struct CallbackItem {
-        void(__stdcall* proc)(void*);
-        void* param;
+    // ---------------- 异步任务基类（堆分配，shared_ptr 自持生命周期，彻底消除 UAF） ----------------
+    struct ITask {
+        virtual ~ITask() = default;
+        virtual void Run() = 0;
     };
-    static SRWLOCK g_cbLock = SRWLOCK_INIT;
-    static std::vector<std::pair<ULONG_PTR, CallbackItem>> g_callbacks;
-    static std::atomic<ULONG_PTR> g_nextToken{1};
 
-    static const UINT GetDispatchMsg() {
-        return RegisterWindowMessageW(L"TMTaskbarReserve_Dispatch_Msg_V2");
+    // 独立 SEH 包装函数：内部不含需要析构的 C++ 局部对象，避免编译器 C2712
+    static void RunTaskSeh(ITask* t) {
+        __try {
+            t->Run();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
     }
 
-    static LRESULT CALLBACK WindowHookProc(int code, WPARAM wParam, LPARAM lParam) {
+    // ---------------- 常驻隐藏消息窗口派发通道（稳态主力，无钩子、无 SendMessageTimeout） ----------------
+    static const wchar_t kAsyncWndClass[] = L"TMReserveAsyncMsgWnd_V4";
+    static const UINT WM_TM_RUN_TASK = WM_APP + 0x4A7;
+
+    struct AsyncEntry {
+        HWND hWnd = nullptr;
+        ULONGLONG postTick = 0;
+        std::shared_ptr<ITask> task;
+    };
+    static std::mutex g_asyncMtx;
+    static std::map<ULONG_PTR, AsyncEntry> g_asyncTasks;
+    static std::atomic<ULONG_PTR> g_nextAsyncToken{1};
+
+    static LRESULT CALLBACK AsyncWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+        if (msg == WM_TM_RUN_TASK) {
+            std::shared_ptr<ITask> task;
+            {
+                std::lock_guard<std::mutex> lk(g_asyncMtx);
+                auto it = g_asyncTasks.find(static_cast<ULONG_PTR>(lParam));
+                if (it != g_asyncTasks.end()) {
+                    task = std::move(it->second.task);
+                    g_asyncTasks.erase(it);
+                }
+            }
+            if (task) {
+                RunTaskSeh(task.get());   // 执行期间 task（局部 shared_ptr）保活，Run() 完成后自动释放参数
+            }
+            return 0;
+        }
+        if (msg == WM_NCDESTROY) {
+            {
+                std::lock_guard<std::mutex> lk(g_asyncMtx);
+                for (auto it = g_asyncTasks.begin(); it != g_asyncTasks.end();) {
+                    if (it->second.hWnd == hWnd) it = g_asyncTasks.erase(it);
+                    else ++it;
+                }
+            }
+            // 若该消息窗口被外部销毁且仍有任务没来得及执行，通知上层必要时重绑
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
+    }
+
+    static bool EnsureAsyncWndClassRegistered() {
+        static bool s_registered = false;
+        if (s_registered) return true;
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = AsyncWndProc;
+        wc.hInstance = g_hModule;
+        wc.lpszClassName = kAsyncWndClass;
+        ATOM atom = RegisterClassExW(&wc);
+        if (atom) { s_registered = true; return true; }
+        if (GetLastError() == ERROR_CLASS_ALREADY_EXISTS) { s_registered = true; return true; }
+        return false;
+    }
+
+    // 必须在目标 UI 线程上下文内调用：创建属于该线程的常驻消息专用窗口
+    static HWND CreateAsyncMsgWndOnCurrentThread() {
+        if (!EnsureAsyncWndClassRegistered()) return nullptr;
+        HWND h = CreateWindowExW(0, kAsyncWndClass, L"TMReserveAsync", WS_POPUP,
+            0, 0, 0, 0, HWND_MESSAGE, nullptr, g_hModule, nullptr);
+        return h;
+    }
+
+    static bool PostTaskAsync(HWND hMsgWnd, const std::shared_ptr<ITask>& task) {
+        if (!hMsgWnd || !IsWindow(hMsgWnd) || !task) return false;
+        ULONG_PTR token = g_nextAsyncToken.fetch_add(1);
+        {
+            std::lock_guard<std::mutex> lk(g_asyncMtx);
+            // 保险丝：清理极端情况下超过 60 秒未被消费且窗口已失效的残留项
+            ULONGLONG nowT = GetTickCount64();
+            for (auto it = g_asyncTasks.begin(); it != g_asyncTasks.end();) {
+                bool stale = (nowT - it->second.postTick > 60000) || !IsWindow(it->second.hWnd);
+                if (stale) it = g_asyncTasks.erase(it);
+                else ++it;
+            }
+            g_asyncTasks[token] = AsyncEntry{ hMsgWnd, nowT, task };
+        }
+        if (!PostMessageW(hMsgWnd, WM_TM_RUN_TASK, 0, static_cast<LPARAM>(token))) {
+            std::lock_guard<std::mutex> lk(g_asyncMtx);
+            g_asyncTasks.erase(token);
+            return false;
+        }
+        return true;
+    }
+
+    // ---------------- 一次性安全引导通道（仅用于创建消息窗口与定位绑定，非常驻） ----------------
+    static const UINT WM_TM_RUN_BOOT = WM_APP + 0x4B9;
+
+    struct BootItem {
+        std::function<void()> fn;
+        SharedHandle done;
+        HANDLE rawDone = nullptr;   // 指向 done->h（done 为 shared_ptr 保活，rawDone 永不悬空）
+    };
+
+    static void InvokeBootFnCppSafe(BootItem* bi) {
+        try { if (bi && bi->fn) bi->fn(); } catch (...) {}
+    }
+
+    static void RunBootItemSeh(BootItem* bi) {
+        __try {
+            InvokeBootFnCppSafe(bi);
+            if (bi && bi->rawDone) SetEvent(bi->rawDone);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            if (bi && bi->rawDone) SetEvent(bi->rawDone);
+        }
+    }
+
+    static std::mutex g_bootMtx;
+    static std::map<ULONG_PTR, std::shared_ptr<BootItem>> g_bootItems;
+    static std::atomic<ULONG_PTR> g_nextBootToken{1};
+
+    static LRESULT CALLBACK BootHookProc(int code, WPARAM wParam, LPARAM lParam) {
         if (code == HC_ACTION) {
             const CWPSTRUCT* cs = reinterpret_cast<const CWPSTRUCT*>(lParam);
-            if (cs && cs->message == GetDispatchMsg()) {
+            if (cs && cs->message == WM_TM_RUN_BOOT) {
                 ULONG_PTR token = static_cast<ULONG_PTR>(cs->lParam);
-                CallbackItem item{nullptr, nullptr};
-                AcquireSRWLockExclusive(&g_cbLock);
-                for (auto it = g_callbacks.begin(); it != g_callbacks.end(); ++it) {
-                    if (it->first == token) {
-                        item = it->second;
-                        g_callbacks.erase(it);
-                        break;
+                std::shared_ptr<BootItem> bi;
+                {
+                    std::lock_guard<std::mutex> lk(g_bootMtx);
+                    auto it = g_bootItems.find(token);
+                    if (it != g_bootItems.end()) {
+                        bi = it->second;
+                        g_bootItems.erase(it);
                     }
                 }
-                ReleaseSRWLockExclusive(&g_cbLock);
-                if (item.proc) {
-                    __try { item.proc(item.param); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+                if (bi) {
+                    // bi 为局部 shared_ptr：即便发送方超时返回，bi->fn 捕获的上下文与 done 事件句柄也必定存活到执行完
+                    RunBootItemSeh(bi.get());
                 }
             }
         }
         return CallNextHookEx(nullptr, code, wParam, lParam);
     }
 
-    static bool RunOnUiThread(HWND hwnd, void(__stdcall* proc)(void*), void* param, DWORD timeoutMs = 5000) {
+    // 同步引导执行：只有当任务已完成（done 被置位）才返回 true；超时返回 false 后，调用方【严禁读取结果字段】。
+    // userFn 内部只允许按值捕获 POD 指针或 std::shared_ptr 上下文，严禁按引用捕获调用方栈变量。
+    static bool RunBootSync(HWND hwnd, const std::function<void()>& userFn, DWORD timeoutMs) {
         if (!hwnd || !IsWindow(hwnd)) return false;
         DWORD threadId = GetWindowThreadProcessId(hwnd, nullptr);
         if (!threadId) return false;
+
         if (threadId == GetCurrentThreadId()) {
-            __try { proc(param); } __except (EXCEPTION_EXECUTE_HANDLER) {}
+            auto bi = std::make_shared<BootItem>();
+            bi->done = NewEventHandle();
+            bi->rawDone = bi->done ? bi->done->h : nullptr;
+            bi->fn = userFn;
+            RunBootItemSeh(bi.get());
             return true;
         }
 
-        const UINT msg = GetDispatchMsg();
-        ULONG_PTR token = g_nextToken.fetch_add(1);
+        SharedHandle ev = NewEventHandle();
+        if (!ev || !ev->h) return false;
 
-        AcquireSRWLockExclusive(&g_cbLock);
-        g_callbacks.push_back({token, {proc, param}});
-        ReleaseSRWLockExclusive(&g_cbLock);
+        ULONG_PTR token = g_nextBootToken.fetch_add(1);
+        auto bi = std::make_shared<BootItem>();
+        bi->fn = userFn;
+        bi->done = ev;
+        bi->rawDone = ev->h;
 
-        HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, WindowHookProc, g_hModule, threadId);
+        {
+            std::lock_guard<std::mutex> lk(g_bootMtx);
+            g_bootItems[token] = bi;
+        }
+
+        HHOOK hook = SetWindowsHookExW(WH_CALLWNDPROC, BootHookProc, g_hModule, threadId);
         if (!hook) {
-            AcquireSRWLockExclusive(&g_cbLock);
-            for (auto it = g_callbacks.begin(); it != g_callbacks.end(); ++it) {
-                if (it->first == token) { g_callbacks.erase(it); break; }
-            }
-            ReleaseSRWLockExclusive(&g_cbLock);
+            std::lock_guard<std::mutex> lk(g_bootMtx);
+            g_bootItems.erase(token);
             return false;
         }
 
+        ULONGLONG startTick = GetTickCount64();
         DWORD_PTR msgResult = 0;
-        BOOL sent = SendMessageTimeoutW(hwnd, msg, 0, static_cast<LPARAM>(token), SMTO_ABORTIFHUNG, timeoutMs, &msgResult);
-        bool executed = false;
-        AcquireSRWLockExclusive(&g_cbLock);
-        bool stillInMap = false;
-        for (auto it = g_callbacks.begin(); it != g_callbacks.end(); ++it) {
-            if (it->first == token) { stillInMap = true; break; }
-        }
-        if (stillInMap) {
-            for (auto it = g_callbacks.begin(); it != g_callbacks.end(); ++it) {
-                if (it->first == token) { g_callbacks.erase(it); break; }
-            }
-        } else {
-            executed = true;
-        }
-        ReleaseSRWLockExclusive(&g_cbLock);
-
+        BOOL sent = SendMessageTimeoutW(hwnd, WM_TM_RUN_BOOT, 0, static_cast<LPARAM>(token),
+            SMTO_ABORTIFHUNG, timeoutMs, &msgResult);
         UnhookWindowsHookEx(hook);
-        return sent && executed;
+
+        if (!sent) {
+            std::lock_guard<std::mutex> lk(g_bootMtx);
+            g_bootItems.erase(token);
+            return false;
+        }
+
+        ULONGLONG elapsed = GetTickCount64() - startTick;
+        DWORD remain = (elapsed >= timeoutMs) ? 0 : static_cast<DWORD>(timeoutMs - elapsed);
+        DWORD wr = WaitForSingleObject(ev->h, remain);
+        if (wr == WAIT_OBJECT_0) {
+            // 确认 userFn 已执行完毕，结果可安全读取
+            return true;
+        }
+        // 超时：清理 map 中尚未被取走的项（若已被钩子取出执行，则由钩子栈上的 shared_ptr 继续保活直至完成）
+        {
+            std::lock_guard<std::mutex> lk(g_bootMtx);
+            g_bootItems.erase(token);
+        }
+        return false;
     }
 
+    // ---------------- 视觉树辅助（仅在绑定定位或首次 Clean / 还原时使用，稳态绝不遍历） ----------------
     static std::wstring SafeClassName(const FrameworkElement& el) {
         try { return std::wstring(winrt::get_class_name(el).c_str()); } catch (...) { return L""; }
     }
@@ -226,7 +396,6 @@ namespace {
         }
     }
 
-    // 只收集应用按钮（类名严格等于 Taskbar.TaskListButton，绝不含开始按钮面板）
     static void CollectAppButtons(const FrameworkElement& root, std::vector<FrameworkElement>& out, int depth, bool onlyVisible) {
         if (!root || depth > 9) return;
         std::wstring cn = SafeClassName(root);
@@ -237,7 +406,7 @@ namespace {
             } catch (...) {}
             return;
         }
-        if (cn == L"Taskbar.TaskListButtonPanel") return; // 开始按钮容器，不深入也不修改
+        if (cn == L"Taskbar.TaskListButtonPanel") return;
 
         int n = 0;
         try { n = Media::VisualTreeHelper::GetChildrenCount(root); } catch (...) { return; }
@@ -249,7 +418,29 @@ namespace {
         }
     }
 
-    // ---------------- 视觉树快照收集 ----------------
+    static bool MatchMainFrame(const FrameworkElement& frame, double trayWinWidthPx, double scale) {
+        try {
+            if (!frame) return false;
+            double fw = frame.ActualWidth();
+            double fh = frame.ActualHeight();
+            if (fw <= 0 || fh < 30) return false;
+            if (std::abs(fw * scale - trayWinWidthPx) > 24.0) return false;
+            return true;
+        } catch (...) { return false; }
+    }
+
+    static double GetScaleForHwnd(HWND hWnd) {
+        UINT dpi = hWnd ? GetDpiForWindow(hWnd) : 0;
+        if (dpi == 0) dpi = GetDpiForSystem();
+        if (dpi == 0) dpi = 96;
+        double s = static_cast<double>(dpi) / 96.0;
+        return s > 0.1 ? s : 1.0;
+    }
+
+    static double DMax(double a, double b) { return (a > b) ? a : b; }
+    static double DMin(double a, double b) { return (a < b) ? a : b; }
+
+    // ---------------- 视觉树快照（修复版：参数与回调全部由 shared_ptr/com_ptr 强引用保活） ----------------
     struct TreeSnapshot {
         std::mutex lock;
         std::vector<InstanceHandle> trayFrames;
@@ -281,206 +472,103 @@ namespace {
 
     struct AdviseParam {
         com_ptr<IXamlDiagnostics> diag;
-        IVisualTreeServiceCallback* cb;
+        com_ptr<Watcher> watcher;                 // 强引用 Watcher（IVisualTreeServiceCallback2* 公有继承自 IVisualTreeServiceCallback*），即便超时也不产生悬空回调
+        SharedHandle done;
         HRESULT hr = E_FAIL;
-        HANDLE done = nullptr;
         bool isAdvise = true;
     };
 
     static DWORD WINAPI AdviseCallThread(LPVOID p) {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        auto* ap = static_cast<AdviseParam*>(p);
+        // 子线程独立持有一份 shared_ptr：主线程超时直接返回也不影响这里的 diag / cb / done 存活
+        std::shared_ptr<AdviseParam> ap = *static_cast<std::shared_ptr<AdviseParam>*>(p);
+        delete static_cast<std::shared_ptr<AdviseParam>*>(p);
+
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        bool coOk = (hrCo == S_OK || hrCo == S_FALSE);
         try {
             auto service = ap->diag.as<IVisualTreeService3>();
-            if (ap->isAdvise) ap->hr = service->AdviseVisualTreeChange(ap->cb);
-            else { service->UnadviseVisualTreeChange(ap->cb); ap->hr = S_OK; }
+            if (ap->isAdvise) ap->hr = service->AdviseVisualTreeChange(ap->watcher.get());
+            else { service->UnadviseVisualTreeChange(ap->watcher.get()); ap->hr = S_OK; }
         } catch (...) { ap->hr = E_FAIL; }
-        if (ap->done) SetEvent(ap->done);
+
+        HANDLE hEv = ap->done ? ap->done->h : nullptr;
+        if (coOk) CoUninitialize();
+        // 最后再 SetEvent，唤醒前本函数不再访问 ap 的任何字段（仅 apLocal 析构安全执行）
+        if (hEv) SetEvent(hEv);
         return 0;
     }
 
-    static void RunAdviseCall(com_ptr<IXamlDiagnostics> diag, IVisualTreeServiceCallback* cb, bool isAdvise) {
-        AdviseParam* ap = new AdviseParam();
+    static bool RunAdviseCall(com_ptr<IXamlDiagnostics> diag, const com_ptr<Watcher>& watcher, bool isAdvise) {
+        if (!diag || !watcher) return false;
+        auto ap = std::make_shared<AdviseParam>();
         ap->diag = diag;
-        ap->cb = cb;
+        ap->watcher = watcher;
         ap->isAdvise = isAdvise;
-        ap->done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        HANDLE h = CreateThread(nullptr, 0, AdviseCallThread, ap, 0, nullptr);
-        if (h) {
-            DWORD wr = WaitForSingleObject(ap->done, 12000);
-            CloseHandle(h);
-            if (wr == WAIT_OBJECT_0) {
-                CloseHandle(ap->done);
-                delete ap;
-                return;
-            }
-        }
-        if (ap->done) CloseHandle(ap->done);
-        ap->done = nullptr;
-        ap->diag = nullptr;
+        ap->done = NewEventHandle();
+        if (!ap->done || !ap->done->h) return false;
+
+        auto* arg = new std::shared_ptr<AdviseParam>(ap);
+        HANDLE h = CreateThread(nullptr, 0, AdviseCallThread, arg, 0, nullptr);
+        if (!h) { delete arg; return false; }
+        DWORD wr = WaitForSingleObject(ap->done->h, 12000);
+        CloseHandle(h);
+        // 超时直接返回 false：ap 与 cb 由子线程栈上的 apLocal 保活到线程结束，无任何句柄提前关闭或对象提前析构
+        return (wr == WAIT_OBJECT_0);
     }
 
-    // ---------------- XAML 状态（只在 UI 线程回调内读写） ----------------
-    static com_ptr<IXamlDiagnostics> g_diag = nullptr;
-    static std::shared_ptr<FrameworkElement> g_frame = nullptr;
-    static std::shared_ptr<FrameworkElement> g_rep = nullptr;
-
-    static bool g_applied = false;
-static bool g_hasBaseline = false;
-static bool g_cleanedBtnCapsOnce = false;
-    static Thickness g_savedRepMargin{};
-    static double g_savedRepMaxWidth = (std::numeric_limits<double>::infinity)();
-    static HorizontalAlignment g_savedRepHA = HorizontalAlignment::Stretch;
-
-    static double g_trayReservePx = 0.0;       // 实测的任务栏右侧系统区预留宽（像素，本机约 938px）
-    static double g_btnCapDip = 180.0;         // 应用按钮 MaxWidth 上限（DIP），默认原版上限 180 DIP
-    static int g_lastBtnCount = -1;            // 上一次统计到的应用按钮个数，用于检测开关窗口
-    static bool g_tryFullCapPending = true;
-    static ULONGLONG g_settleUntilTick = 0;    // 修改参数后的布局稳定等待期，避免读到旧帧误判超调
-    static std::vector<FrameworkElement> g_touchedBtns; // 本轮改过的按钮，供还原清除本地值
-
-    static std::atomic<bool> g_hasFrameAtomic{false};
-    static std::atomic<bool> g_appliedAtomic{false};
-
-    // 单块任务栏的独立绑定与状态（支持主屏 + 副屏同时受管，仅 worker 线程持有生命周期，UI 回调串行访问）
+    // ---------------- 任务栏绑定状态（shared_ptr 管理；原子状态跨线程安全，非原子字段只在指定线程访问） ----------------
     struct BarState {
         HWND hTray = nullptr;
-        std::shared_ptr<FrameworkElement> frame = nullptr;
-        std::shared_ptr<FrameworkElement> rep = nullptr;
-        std::vector<FrameworkElement> touchedBtns;
-        Thickness savedMargin{};
-        HorizontalAlignment savedHA = HorizontalAlignment::Stretch;
-        double savedMaxW = (std::numeric_limits<double>::infinity)();
-        bool hasBaseline = false;
-        bool applied = false;
-        double marginFixDip = 0.0;        // TM 屏 Margin.Right 静态几何校准偏移（DIP，收敛后恒不变）
-        double marginCenterFixDip = 0.0;  // 无 TM 屏对称 Margin 静态几何校准偏移（DIP）
-        int marginErrRounds = 0;          // 连续偏差轮数（避开动画瞬态，防误校准）
-        double cachedSysLeftPx = 0.0;     // 缓存的本屏托盘/时钟最左元素屏幕 X
+        HWND hMsgWnd = nullptr;                          // 仅 worker 线程读写（常驻消息窗口句柄）
+
+        // frame / rep 指针本身仅由 worker 线程读写（任务通过构造时拷贝 shared_ptr 获得自己的引用）
+        std::shared_ptr<FrameworkElement> frame;
+        std::shared_ptr<FrameworkElement> rep;
+
+        // 跨 worker / UI 线程共享的原子标志
+        std::atomic<bool> applied{false};
+        std::atomic<bool> cleanedNativeOnce{false};
+        std::atomic<bool> frameDead{false};
+        std::atomic<bool> applyInFlight{false};
+
+        // 仅由 UI 线程任务内读写（worker 绝不读写该字段）
+        double lastAppliedMaxWDip = -1.0;
+
+        // 仅 worker 线程读写的调度缓存
+        double cachedSysLeftPx = 0.0;
         ULONGLONG sysLeftTick = 0;
         ULONGLONG lastLocateTryTick = 0;
-        double nativeMaxW = -1.0;         // ClearValue 后的原生 MaxWidth（DIP，inf 表示无限）
-        bool cleanedNativeOnce = false;   // 本次绑定是否已执行彻底 ClearValue 洗净
-        ULONGLONG lastLogTick = 0;        // 探针日志限流时间戳
-        double cachedReserveRpx = 0.0;    // 实测推算的 TaskbarCollapsibleLayout 右侧系统区预留宽 R（像素）
-        double cachedSysFrameX = 0.0;     // 实测 SystemTray.SystemTrayFrame 屏幕左边缘
-        double cachedSysFrameW = 0.0;     // 实测 SystemTray.SystemTrayFrame 屏幕宽度
-        double lastAppliedMaxWDip = -1.0;    // 上次写入 rep 的固定 MaxWidth（DIP），稳态用于幂等判断
+        ULONGLONG lastPostApplyTick = 0;
+        ULONGLONG lastMsgWndTryTick = 0;
+        bool lastPostedValid = false;
+        double lastPostedTargetPx = 0.0;
+        double lastPostedScale = 0.0;
+        double lastPostedSysLeftPx = 0.0;
+        RECT lastPostedTrayRect{};
+        LONG lastPostedMode = -1;
+        bool lastPostedIsTm = false;
     };
-    static std::vector<BarState*> g_bars;
 
-    // 当前模块正在服务的任务栏句柄（主屏 Shell_TrayWnd 或副屏 Shell_SecondaryTrayWnd，由 worker 线程每轮更新）
-    static HWND g_activeTrayHwnd = nullptr;
-    static HWND GetActiveTrayHwnd() {
-        if (g_activeTrayHwnd && IsWindow(g_activeTrayHwnd)) return g_activeTrayHwnd;
-        return FindWindowW(L"Shell_TrayWnd", nullptr);
-    }
+    static std::vector<std::shared_ptr<BarState>> g_bars;   // 仅 worker 线程访问
 
-    static double GetScaleForTray() {
-        HWND hTray = GetActiveTrayHwnd();
-        double s = hTray ? (static_cast<double>(GetDpiForWindow(hTray)) / 96.0) : 2.0;
-        return s > 0.1 ? s : 2.0;
-    }
-
-    static bool ScreenRectPx(const FrameworkElement& el, double scale, double& outX, double& outW) {
-        outX = 0; outW = 0;
-        try {
-            HWND hTray = GetActiveTrayHwnd();
-            if (!hTray) return false;
-            RECT tr{};
-            if (!GetWindowRect(hTray, &tr)) return false;
-            double baseX = static_cast<double>(tr.left);
-            if (g_frame && *g_frame) {
-                auto ftr = (*g_frame).TransformToVisual(nullptr);
-                auto fp0 = ftr.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
-                baseX = static_cast<double>(tr.left) - fp0.X * scale;
-            }
-            auto tr1 = el.TransformToVisual(nullptr);
-            auto p0 = tr1.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
-            outX = baseX + p0.X * scale;
-            outW = el.ActualWidth() * scale;
-            return true;
-        } catch (...) { return false; }
-    }
-
-    // 测量按钮容器直接父容器的屏幕左边缘与宽度（像素），用于精确计算左右 Margin 圈定居中安全区
-    static bool ParentScreenRectPx(const FrameworkElement& el, double scale, double& outX, double& outW) {
-        outX = 0; outW = 0;
-        try {
-            HWND hTray = GetActiveTrayHwnd();
-            if (!hTray) return false;
-            RECT tr{};
-            if (!GetWindowRect(hTray, &tr)) return false;
-            double baseX = static_cast<double>(tr.left);
-            if (g_frame && *g_frame) {
-                auto ftr = (*g_frame).TransformToVisual(nullptr);
-                auto fp0 = ftr.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
-                baseX = static_cast<double>(tr.left) - fp0.X * scale;
-            }
-            auto pObj = Media::VisualTreeHelper::GetParent(el);
-            if (!pObj) return false;
-            auto pFe = pObj.try_as<FrameworkElement>();
-            if (!pFe) return false;
-            double pw = pFe.ActualWidth();
-            if (pw <= 10.0) return false;
-            auto ptr1 = pFe.TransformToVisual(nullptr);
-            auto pp0 = ptr1.TransformPoint(winrt::Windows::Foundation::Point{0, 0});
-            outX = baseX + pp0.X * scale;
-            outW = pw * scale;
-            return outW > 200.0;
-        } catch (...) { return false; }
-    }
-
-    static bool MatchMainFrame(const FrameworkElement& frame, double trayWinWidthPx, double scale) {
-        try {
-            if (!frame) return false;
-            double fw = frame.ActualWidth();
-            double fh = frame.ActualHeight();
-            if (fw <= 0 || fh < 30) return false;
-            if (std::abs(fw * scale - trayWinWidthPx) > 24.0) return false;
-            return true;
-        } catch (...) { return false; }
-    }
-
-    static HWND g_locateTrayHwnd = nullptr;
-    static HWND g_baselineTrayHwnd = nullptr;   // 当前 g_trayReservePx 基线是在哪块任务栏测得的
-
-    struct LocateParam {
+    // 定位绑定上下文（堆分配，shared_ptr 管理，引导任务按值捕获 shared_ptr）
+    struct LocateCtx {
         com_ptr<IXamlDiagnostics> diag;
         std::shared_ptr<TreeSnapshot> snap;
-        double scale = 2.0;
+        double scale = 1.0;
         double trayWinWidthPx = 0.0;
-        HWND hTargetTray = nullptr;
         std::wstring probePrefix;
         std::vector<std::shared_ptr<FrameworkElement>> cands;
         std::vector<std::wstring> origNames;
         std::vector<std::wstring> probeNames;
         int matchedIndex = -1;
-        bool found = false;
+        bool bound = false;
+        std::shared_ptr<FrameworkElement> outFrame;
+        std::shared_ptr<FrameworkElement> outRep;
     };
 
-    static bool BindFrameAndRepeater(const FrameworkElement& frame, LocateParam* lp) {
-        if (!MatchMainFrame(frame, lp->trayWinWidthPx, lp->scale)) return false;
-        g_frame = std::make_shared<FrameworkElement>(frame);
-        FrameworkElement rep = FindByName(frame, L"TaskbarFrameRepeater", 0, 6);
-        if (!rep) FindRepeaterFallback(frame, rep, 0);
-        g_rep = rep ? std::make_shared<FrameworkElement>(rep) : nullptr;
-        // 基线常数只在「首次测量」或「切换到另一块目标任务栏」时重测；
-        // 同一任务栏上的窗口原地重建（如动背景透明）绝不重测基线，避免在布局未稳定时采到漂移值。
-        if (g_baselineTrayHwnd != lp->hTargetTray) {
-            g_hasBaseline = false;
-            g_cleanedBtnCapsOnce = false;
-            g_baselineTrayHwnd = lp->hTargetTray;
-        }
-        g_applied = false;
-        lp->found = true;
-        g_hasFrameAtomic.store(true);
-        g_appliedAtomic.store(false);
-        return true;
-    }
-
-    static void __stdcall CollectCandidatesProc(void* p) {
-        auto* lp = static_cast<LocateParam*>(p);
+    static void CollectCandidatesImpl(const std::shared_ptr<LocateCtx>& lp) {
+        if (!lp) return;
         try {
             std::vector<InstanceHandle> tf, tbf;
             {
@@ -509,7 +597,7 @@ static bool g_cleanedBtnCapsOnce = false;
                     auto parentFe = parentObj ? parentObj.try_as<FrameworkElement>() : FrameworkElement{nullptr};
                     if (!parentFe) continue;
                     int nc = Media::VisualTreeHelper::GetChildrenCount(parentFe);
-                    for (int i = 0; i < nc; ++i) {
+                    for (int i = 0; i < nc && i < 60; ++i) {
                         auto ch = Media::VisualTreeHelper::GetChild(parentFe, i).try_as<FrameworkElement>();
                         pushIfFrame(ch);
                     }
@@ -527,7 +615,6 @@ static bool g_cleanedBtnCapsOnce = false;
                 } catch (...) {}
             }
 
-            // 按 ABI 指针去重，并打上唯一临时 Name（XAML Name 默认映射为 UIA AutomationId）
             std::vector<void*> seen;
             for (auto& ch : rawList) {
                 try {
@@ -547,8 +634,8 @@ static bool g_cleanedBtnCapsOnce = false;
         } catch (...) {}
     }
 
-    static void __stdcall RestoreCandidateNamesProc(void* p) {
-        auto* lp = static_cast<LocateParam*>(p);
+    static void RestoreNamesImpl(const std::shared_ptr<LocateCtx>& lp) {
+        if (!lp) return;
         for (size_t i = 0; i < lp->cands.size(); ++i) {
             try {
                 if (lp->cands[i] && *lp->cands[i]) {
@@ -559,17 +646,24 @@ static bool g_cleanedBtnCapsOnce = false;
         }
     }
 
-    static void __stdcall BindChosenFrameProc(void* p) {
-        auto* lp = static_cast<LocateParam*>(p);
+    static void BindChosenImpl(const std::shared_ptr<LocateCtx>& lp) {
+        if (!lp) return;
         try {
             if (lp->matchedIndex >= 0 && lp->matchedIndex < static_cast<int>(lp->cands.size())) {
                 auto cand = lp->cands[lp->matchedIndex];
-                if (cand && *cand) BindFrameAndRepeater(*cand, lp);
+                if (!cand || !*cand) return;
+                FrameworkElement frame = *cand;
+                if (!MatchMainFrame(frame, lp->trayWinWidthPx, lp->scale)) return;
+                FrameworkElement rep = FindByName(frame, L"TaskbarFrameRepeater", 0, 6);
+                if (!rep) FindRepeaterFallback(frame, rep, 0);
+                if (!rep) return;
+                lp->outFrame = std::make_shared<FrameworkElement>(frame);
+                lp->outRep = std::make_shared<FrameworkElement>(rep);
+                lp->bound = true;
             }
-        } catch (...) { lp->found = false; }
+        } catch (...) { lp->bound = false; }
     }
 
-    // 在 worker 线程（非 UI 线程，无消息钩子重入风险）通过系统 UIA 确认哪个候选 Frame 真正属于目标任务栏 hTargetTray
     static int FindCandidateIndexViaUia(HWND hTargetTray, const std::vector<std::wstring>& probeNames) {
         if (!hTargetTray || probeNames.empty()) return -1;
         int foundIdx = -1;
@@ -612,168 +706,258 @@ static bool g_cleanedBtnCapsOnce = false;
         return foundIdx;
     }
 
-    // 为指定任务栏窗口精确定位并绑定主 Frame 与 Repeater（结果写入 bar，不与其他屏互相覆盖）
-    static bool LocateMainFrameForTray(HWND hTray, BarState* bar) {
-        if (!bar) return false;
-        if (!hTray || !g_diag) return false;
-        g_activeTrayHwnd = hTray;
+    static void SetDiag(volatile LONG* field, LONG val) {
+        if (field) InterlockedExchange(field, val);
+    }
+
+    static bool LocateMainFrameForTray(HWND hTray, const std::shared_ptr<BarState>& bar) {
+        if (!bar || !hTray || !g_diag) {
+            return false;
+        }
         RECT rcTray{};
         if (!GetWindowRect(hTray, &rcTray)) return false;
-        double scale = static_cast<double>(GetDpiForWindow(hTray)) / 96.0;
-        if (scale <= 0.1) scale = 2.0;
+        double scale = GetScaleForHwnd(hTray);
 
-        auto snap = std::make_shared<TreeSnapshot>();
+        auto ctx = std::make_shared<LocateCtx>();
+        ctx->diag = g_diag;
+        ctx->snap = std::make_shared<TreeSnapshot>();
+        ctx->scale = scale;
+        ctx->trayWinWidthPx = static_cast<double>(rcTray.right - rcTray.left);
+        ctx->probePrefix = L"TMResProbe_" + std::to_wstring(GetTickCount()) + L"_" + std::to_wstring(reinterpret_cast<ULONG_PTR>(hTray) & 0xFFFF) + L"_";
+
+        auto snap = ctx->snap;
         auto watcher = winrt::make_self<Watcher>(snap);
-        RunAdviseCall(g_diag, watcher.get(), true);
-        RunAdviseCall(g_diag, watcher.get(), false);
+        bool adv1 = false, adv2 = false;
+        if (watcher) {
+            adv1 = RunAdviseCall(g_diag, watcher, true);
+            adv2 = RunAdviseCall(g_diag, watcher, false);
+        }
 
-        LocateParam lp;
-        lp.diag = g_diag;
-        lp.snap = snap;
-        lp.scale = scale;
-        lp.hTargetTray = hTray;
-        lp.trayWinWidthPx = static_cast<double>(rcTray.right - rcTray.left);
-        lp.probePrefix = L"TMResProbe_" + std::to_wstring(GetTickCount()) + L"_" + std::to_wstring(reinterpret_cast<ULONG_PTR>(hTray) & 0xFFFF) + L"_";
-
-        bool colOk = RunOnUiThread(hTray, CollectCandidatesProc, &lp, 6000);
-        if (!colOk || lp.cands.empty()) {
-            if (!lp.cands.empty()) RunOnUiThread(hTray, RestoreCandidateNamesProc, &lp, 3000);
+        bool colOk = RunBootSync(hTray, [ctx]() { CollectCandidatesImpl(ctx); }, 6000);
+        if (!colOk || ctx->cands.empty()) {
+            if (!ctx->cands.empty()) (void)RunBootSync(hTray, [ctx]() { RestoreNamesImpl(ctx); }, 3000);
             return false;
         }
 
-        // 在 worker 线程外通过 UIA 确认候选归属，绝不绑错屏幕
-        lp.matchedIndex = FindCandidateIndexViaUia(hTray, lp.probeNames);
-        if (lp.matchedIndex < 0 && lp.cands.size() == 1) {
-            // 只有 1 个候选时仍需 UIA 确认它不属于另一块任务栏，防止副屏未就绪时误绑主屏
+        ctx->matchedIndex = FindCandidateIndexViaUia(hTray, ctx->probeNames);
+        if (ctx->matchedIndex < 0 && ctx->cands.size() == 1) {
             HWND hMain = FindWindowW(L"Shell_TrayWnd", nullptr);
-            bool sameHwnd = (hTray == hMain);
-            if (sameHwnd) lp.matchedIndex = 0;
+            if (hTray == hMain) ctx->matchedIndex = 0;
         }
 
-        RunOnUiThread(hTray, RestoreCandidateNamesProc, &lp, 3000);
-        if (lp.matchedIndex >= 0) {
-            RunOnUiThread(hTray, BindChosenFrameProc, &lp, 3000);
+        (void)RunBootSync(hTray, [ctx]() { RestoreNamesImpl(ctx); }, 3000);
+        bool bindOk = false;
+        if (ctx->matchedIndex >= 0) {
+            bindOk = RunBootSync(hTray, [ctx]() { BindChosenImpl(ctx); }, 4000);
         }
-        if (lp.found && g_frame && *g_frame && g_rep && *g_rep) {
-            bar->frame = g_frame;
-            bar->rep = g_rep;
-            bar->touchedBtns.clear();
-            bar->hasBaseline = false;
-            bar->applied = false;
-            bar->marginErrRounds = 0;
-            bar->marginFixDip = 0.0;
-            bar->marginCenterFixDip = 0.0;
-            bar->cleanedNativeOnce = false;
-        bar->lastAppliedMaxWDip = -1.0;
-            g_frame = nullptr;
-            g_rep = nullptr;
-            g_hasFrameAtomic.store(false);
-            g_appliedAtomic.store(false);
+        if (bindOk && ctx->bound && ctx->outFrame && ctx->outRep) {
+            bar->frame = ctx->outFrame;
+            bar->rep = ctx->outRep;
+            bar->cleanedNativeOnce.store(false);
+            bar->applied.store(false);
+            bar->frameDead.store(false);
+            bar->lastPostedValid = false;
+            bar->lastPostApplyTick = 0;
             return true;
         }
-        g_frame = nullptr;
-        g_rep = nullptr;
         return false;
     }
 
-    static void ProbeLog(const std::wstring&) noexcept
-    {
-        // 正式版不写任何临时诊断文件，保持零磁盘副作用。
-    }
+    // ---------------- 稳态执行任务（通过常驻消息窗口异步执行，不含任何视觉树遍历） ----------------
+    struct InFlightGuard {
+        std::atomic<bool>& flag;
+        explicit InFlightGuard(std::atomic<bool>& f) : flag(f) {}
+        ~InFlightGuard() { flag.store(false); }
+    };
 
-    static std::wstring ShortName(const FrameworkElement& el) {
-        std::wstring cn = SafeClassName(el);
-        if (cn == L"Taskbar.TaskListButtonPanel") return L"StartPanel";
-        try {
-            std::wstring nm(el.Name().c_str());
-            if (nm.find(L"Start") != std::wstring::npos) return L"StartBtn";
-        } catch (...) {}
-        return L"AppBtn";
-    }
+    // mode: 0 = 右侧保护（默认），1 = 左侧保护（左对齐分支，TM 在左侧）
+    static void ApplyFixedLayoutCore(BarState* bar, const FrameworkElement& frame, const FrameworkElement& rep,
+        double targetBoundaryPx, double sysLeftPx, double scale, int mode) {
+        RECT rcTray{};
+        if (!GetWindowRect(bar->hTray, &rcTray)) return;
 
-    // 收集整行排布元素（开始按钮面板 + 所有可见应用按钮），按屏幕左边缘排序，用于测量整行跨度与中心
-    static void CollectRowItems(const FrameworkElement& root, std::vector<FrameworkElement>& out, int depth) {
-        if (!root || depth > 9) return;
-        std::wstring cn = SafeClassName(root);
-        if (cn == L"Taskbar.TaskListButton" || cn == L"Taskbar.TaskListButtonPanel") {
-            try {
-                if (root.Visibility() == Visibility::Visible && root.ActualWidth() > 5.0)
-                    out.push_back(root);
-            } catch (...) {}
-            return;
+        // 1. 首次绑定：ClearValue 还原纯原生（仅一次，不遍历收集 SnapshotRowItems）
+        if (!bar->cleanedNativeOnce.load()) {
+            try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
+            try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
+            try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
+            std::vector<FrameworkElement> allBtns;
+            try { CollectAppButtons(frame, allBtns, 0, false); } catch (...) {}
+            for (auto& b : allBtns) {
+                try { b.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
+            }
+            bar->lastAppliedMaxWDip = -1.0;   // 该字段仅 UI 线程任务内访问
+            bar->cleanedNativeOnce.store(true);
         }
-        int n = 0;
-        try { n = Media::VisualTreeHelper::GetChildrenCount(root); } catch (...) { return; }
-        for (int i = 0; i < n && i < 50; ++i) {
-            try {
-                auto ch = Media::VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
-                if (ch) CollectRowItems(ch, out, depth + 1);
-            } catch (...) {}
+
+        // 2. 统一 DIP 缩放常数计算：所有像素常数 = DIP 常数 * scale
+        double pCenter = (static_cast<double>(rcTray.left) + static_cast<double>(rcTray.right)) / 2.0;
+        double sysLeftEff = (sysLeftPx > static_cast<double>(rcTray.left) + 50.0)
+            ? sysLeftPx : (static_cast<double>(rcTray.right) - kSysTrayFallbackDip * scale);
+        double trayZoneW_px = DMax(0.0, static_cast<double>(rcTray.right) - sysLeftEff);
+        double R_use_px = DMax(kMinSysZoneDip * scale, trayZoneW_px + (kSysExtraDip - kSafeMarginDip) * scale);
+
+        double safeMaxWDip = 0.0;
+        if (mode == 1) {
+            // 左对齐分支（onLeftMode：TM 停靠左侧）：targetBoundaryPx 为 TM 右边缘 + 间距的左红线
+            // 对称容器左边缘 = pCenter - MaxW/2 >= targetLeftPx → MaxW <= 2*(pCenter - targetLeftPx)
+            double W_left_px = 2.0 * (pCenter - targetBoundaryPx);
+            // 同时保护右侧系统托盘不被向右扩展的紧凑布局挤压
+            double rightRedPx = sysLeftEff - kGapDip * scale;
+            double W_right_px = 2.0 * (rightRedPx - pCenter) + 2.0 * R_use_px;
+            double W_rep_px = DMax(kMinMaxWDip * scale, DMin(W_left_px, W_right_px));
+            safeMaxWDip = W_rep_px / scale;
+        } else {
+            // 右侧分支（默认，保持已验收黄金公式）
+            double W_rep_px = DMax(kMinMaxWDip * scale, 2.0 * (targetBoundaryPx - pCenter) + 2.0 * R_use_px);
+            safeMaxWDip = W_rep_px / scale;
         }
+
+        // 3. 幂等写入：值未变且未被外部重置时绝不调用 setter，动画 100% 交给原生
+        bool needWrite = false;
+        double curMaxW = (std::numeric_limits<double>::infinity)();
+        try { curMaxW = rep.MaxWidth(); } catch (...) {}
+        if (bar->lastAppliedMaxWDip < 0.0) {
+            needWrite = true;
+        } else if (std::isinf(curMaxW) || std::abs(curMaxW - safeMaxWDip) > 0.25) {
+            needWrite = true;
+        }
+        if (needWrite) {
+            try { rep.MaxWidth(safeMaxWDip); } catch (...) {}
+            bar->lastAppliedMaxWDip = safeMaxWDip;
+        }
+        bar->applied.store(true);
     }
 
-    struct ItemRect { std::wstring label; long x; long w; };
+    class ApplyTask : public ITask {
+    public:
+        std::shared_ptr<BarState> bar;
+        std::shared_ptr<FrameworkElement> frame;
+        std::shared_ptr<FrameworkElement> rep;
+        double targetBoundaryPx = 0.0;
+        double sysLeftPx = 0.0;
+        double scale = 1.0;
+        int mode = 0;
 
-    static std::vector<ItemRect> SnapshotRowItems(const FrameworkElement& frame, double scale, double rcLeft, double rcRight, long& outMinL, long& outMaxR) {
-        std::vector<ItemRect> res;
-        outMinL = 0; outMaxR = 0;
-        if (!frame) return res;
-        std::vector<FrameworkElement> items;
-        CollectRowItems(frame, items, 0);
-        for (auto& el : items) {
-            double sx = 0.0, sw = 0.0;
-            if (ScreenRectPx(el, scale, sx, sw) && sw > 5.0 && sx >= rcLeft - 40.0 && sx <= rcRight + 40.0) {
-                ItemRect r{ ShortName(el), static_cast<long>(std::llround(sx)), static_cast<long>(std::llround(sw)) };
-                res.push_back(r);
+        ApplyTask(std::shared_ptr<BarState> b, std::shared_ptr<FrameworkElement> f, std::shared_ptr<FrameworkElement> r,
+            double targetPx, double sysLeft, double sc, int m)
+            : bar(std::move(b)), frame(std::move(f)), rep(std::move(r)), targetBoundaryPx(targetPx), sysLeftPx(sysLeft), scale(sc), mode(m) {}
+
+        void Run() override {
+            InFlightGuard guard(bar->applyInFlight);
+            if (!bar || !frame || !rep) {
+                bar->frameDead.store(true);
+                return;
+            }
+            try {
+                (void)frame->ActualWidth();
+                (void)rep->ActualWidth();
+            } catch (...) {
+                bar->applied.store(false);
+                bar->cleanedNativeOnce.store(false);
+                bar->frameDead.store(true);
+                return;
+            }
+            try {
+                ApplyFixedLayoutCore(bar.get(), *frame, *rep, targetBoundaryPx, sysLeftPx, scale, mode);
+            } catch (...) {
+                bar->applied.store(false);
+                bar->frameDead.store(true);
             }
         }
-        for (size_t i = 0; i < res.size(); ++i) {
-            for (size_t j = i + 1; j < res.size(); ++j) {
-                if (res[j].x < res[i].x) { ItemRect t = res[i]; res[i] = res[j]; res[j] = t; }
-            }
-        }
-        if (!res.empty()) {
-            outMinL = res.front().x;
-            outMaxR = res.back().x + res.back().w;
-            for (auto& r : res) {
-                if (r.x < outMinL) outMinL = r.x;
-                if (r.x + r.w > outMaxR) outMaxR = r.x + r.w;
-            }
-        }
-        return res;
-    }
+    };
 
-    static bool FindSysTrayFrameRect(const FrameworkElement& root, double scale, double& outX, double& outW, int depth) {
-        if (!root || depth > 10) return false;
-        std::wstring cn = SafeClassName(root);
-        if (cn == L"SystemTray.SystemTrayFrame" || cn.find(L"SystemTrayFrame") != std::wstring::npos) {
-            if (ScreenRectPx(root, scale, outX, outW) && outW > 40.0 && outW < 2000.0) return true;
+    class RestoreTask : public ITask {
+    public:
+        std::shared_ptr<BarState> bar;
+        std::shared_ptr<FrameworkElement> frame;
+        std::shared_ptr<FrameworkElement> rep;
+        std::atomic<bool> finished{false};
+
+        explicit RestoreTask(std::shared_ptr<BarState> b) : bar(std::move(b)) {
+            if (b) { frame = b->frame; rep = b->rep; }
         }
-        int n = 0;
-        try { n = Media::VisualTreeHelper::GetChildrenCount(root); } catch (...) { return false; }
-        for (int i = 0; i < n && i < 40; ++i) {
+
+        void Run() override {
+            bool expected = false;
+            if (!finished.compare_exchange_strong(expected, true)) return; // 防重复执行
             try {
-                auto ch = Media::VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
-                if (ch && FindSysTrayFrameRect(ch, scale, outX, outW, depth + 1)) return true;
+                if (rep && *rep) {
+                    try { (*rep).ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
+                    try { (*rep).ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
+                    try { (*rep).ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
+                }
+                std::vector<FrameworkElement> allBtns;
+                if (frame && *frame) {
+                    try { CollectAppButtons(*frame, allBtns, 0, false); } catch (...) {}
+                }
+                for (auto& el : allBtns) {
+                    try { el.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
+                }
             } catch (...) {}
+            if (bar) {
+                bar->applied.store(false);
+                bar->cleanedNativeOnce.store(false);
+            }
+            g_restoreOutstanding.fetch_sub(1);
         }
-        return false;
+    };
+
+    // 投递 Restore：优先走常驻消息窗口异步执行；消息窗口不可用时用安全引导同步执行；任务内部保证计数只减一次
+    static void DispatchRestore(const std::shared_ptr<BarState>& bar) {
+        if (!bar) return;
+        if (!bar->applied.load() && !bar->cleanedNativeOnce.load()) return;
+        g_restoreOutstanding.fetch_add(1);
+        auto task = std::make_shared<RestoreTask>(bar);
+        bool posted = false;
+        if (bar->hMsgWnd && IsWindow(bar->hMsgWnd)) {
+            posted = PostTaskAsync(bar->hMsgWnd, task);
+        }
+        if (!posted) {
+            if (bar->hTray && IsWindow(bar->hTray)) {
+                (void)RunBootSync(bar->hTray, [task]() { task->Run(); }, 3000);
+            } else {
+                // 窗口已销毁，无需恢复属性，直接由主线程代为结算一次计数
+                task->Run();   // Run 内部自行结算一次计数（窗口无效时 rep 操作被 try 安全忽略）
+            }
+        }
     }
 
-    static std::wstring FormatSnap(const std::vector<ItemRect>& v) {
-        std::wstring s;
-        for (size_t i = 0; i < v.size(); ++i) {
-            if (i) s += L" ";
-            s += v[i].label + L"[" + std::to_wstring(v[i].x) + L"," + std::to_wstring(v[i].w) + L"]";
+    struct WorkerCtx {
+        HANDLE hTmProc = nullptr;
+        DWORD cachedTmPid = 0;
+        LONG lastTmHb = -1;
+        ULONGLONG lastTmHbTick = 0;
+    };
+
+    struct EnumTrayCtx {
+        DWORD pid;
+        std::vector<HWND>* out;
+    };
+    static BOOL CALLBACK EnumSecondaryTrayProc(HWND h, LPARAM l) {
+        auto* ctx = reinterpret_cast<EnumTrayCtx*>(l);
+        if (!h || !IsWindowVisible(h)) return TRUE;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid != ctx->pid) return TRUE;
+        wchar_t cls[128] = {};
+        GetClassNameW(h, cls, 128);
+        if (wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+            bool dup = false;
+            for (HWND e : *ctx->out) { if (e == h) { dup = true; break; } }
+            if (!dup) ctx->out->push_back(h);
         }
-        return s;
+        return TRUE;
     }
 
-    static double DMax(double a, double b) { return (a > b) ? a : b; }
-    static double DMin(double a, double b) { return (a < b) ? a : b; }
+    static void CollectAllTrays(std::vector<HWND>& out) {
+        out.clear();
+        HWND hMain = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (hMain && IsWindow(hMain)) out.push_back(hMain);
+        EnumTrayCtx ctx{ GetCurrentProcessId(), &out };
+        EnumWindows(EnumSecondaryTrayProc, reinterpret_cast<LPARAM>(&ctx));
+    }
 
-    // worker 线程调用：通过 UIA 读取该任务栏右侧系统区（SystemTray.* 按钮：托盘箭头/图标/输入法/网络音量/时钟）
-    // 最左侧元素的真实屏幕左边缘 X，作为无 TM 屏的右边界硬保护线。要求单个元素宽 <= 400px 以排除全宽面板容器。
     static double QueryTraySystemLeftPx(HWND hTray) {
         if (!hTray || !IsWindow(hTray)) return 0.0;
         RECT rcTray{};
@@ -792,7 +976,7 @@ static bool g_cleanedBtnCapsOnce = false;
                 VARIANT v;
                 VariantInit(&v);
                 v.vt = VT_I4;
-                v.lVal = 50000; // UIA_ButtonControlTypeId (Button)
+                v.lVal = 50000; // Button
                 if (SUCCEEDED(s_pUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &pCond)) && pCond) {
                     if (SUCCEEDED(pTrayEl->FindAll(TreeScope_Descendants, pCond, &pArr)) && pArr) {
                         int len = 0;
@@ -828,196 +1012,27 @@ static bool g_cleanedBtnCapsOnce = false;
         return minX;
     }
 
-
-    struct BarApplyParam {
-        BarState* bar = nullptr;
-        bool isTmBar = false;
-        double targetRightPx = 0.0;   // 调用方算好的右红线：TM 屏为 tmLeft-12；无 TM 屏为 sysLeft-12
-        double scale = 2.0;
-        double sysLeftPx = 0.0;
-        bool ok = false;
-        bool frameDead = false;
-        long maxBtnRightPx = 0;
-        long trayLeftScreenPx = 0;
+    struct CreateWndResult {
+        HWND hwnd = nullptr;
     };
 
-    // ---------------- UI 线程回调：对单块任务栏执行固定参数排布 ----------------
-    static void __stdcall SlotApplyBarProc(void* p) {
-        auto* ap = static_cast<BarApplyParam*>(p);
-        ap->ok = false;
-        ap->frameDead = false;
-        try {
-            BarState* bar = ap->bar;
-            if (!bar || !bar->frame || !*bar->frame || !bar->rep || !*bar->rep) {
-                ap->frameDead = true;
-                return;
-            }
-            g_activeTrayHwnd = bar->hTray;
-            g_frame = bar->frame;
-            g_rep = bar->rep;
+    static bool EnsureBarMsgWindow(HWND hTray, const std::shared_ptr<BarState>& bar, ULONGLONG nowTick) {
+        if (!bar) return false;
+        if (bar->hMsgWnd && IsWindow(bar->hMsgWnd)) return true;
+        bar->hMsgWnd = nullptr;
+        if (nowTick - bar->lastMsgWndTryTick < 1000 && bar->lastMsgWndTryTick != 0) return false;
+        bar->lastMsgWndTryTick = nowTick;
 
-            FrameworkElement frame = *bar->frame;
-            FrameworkElement rep = *bar->rep;
-            try {
-                (void)frame.ActualWidth();
-                (void)rep.ActualWidth();
-            } catch (...) {
-                ap->frameDead = true;
-                return;
-            }
-
-            RECT rcTray{};
-            if (!GetWindowRect(bar->hTray, &rcTray)) return;
-            double scale = ap->scale > 0.1 ? ap->scale : 2.0;
-            double targetRightPx = ap->targetRightPx;
-
-            // 1. 首次绑定：彻底 ClearValue 洗净历史本地属性，回到纯原生
-            if (!bar->cleanedNativeOnce) {
-                try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
-                try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
-                try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
-                std::vector<FrameworkElement> allBtns;
-                try { CollectAppButtons(frame, allBtns, 0, false); } catch (...) {}
-                for (auto& b : bar->touchedBtns) allBtns.push_back(b);
-                for (auto& b : allBtns) {
-                    try { b.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
-                }
-                bar->touchedBtns.clear();
-                bar->nativeMaxW = (std::numeric_limits<double>::infinity)();
-                bar->cleanedNativeOnce = true;
-                bar->hasBaseline = true;
-                bar->lastAppliedMaxWDip = -1.0;
-                long nMinL = 0, nMaxR = 0;
-                std::vector<ItemRect> snapN = SnapshotRowItems(frame, scale, rcTray.left, rcTray.right, nMinL, nMaxR);
-                ProbeLog(L"FIXED-CLEAN isTm=" + std::to_wstring(ap->isTmBar ? 1 : 0) + L" natSpan=[" + std::to_wstring(nMinL) + L"," + std::to_wstring(nMaxR) + L"] items: " + FormatSnap(snapN));
-            }
-
-            // 2. 固定对称 MaxWidth 公式：MaxW_px = 2*(targetRight - pCenter) + 2*R_use
-            //    使 TaskbarCollapsibleLayout 内部可用右边界（repScrR - R_true = pCenter + MaxW_px/2 - R_true）落在红线 targetRight 内侧一点点。
-            //    未占满（原生 natR 在红线内）时按钮保持原生居中全词不动；超预算时交给 Windows 原生紧凑一次性压缩与恢复。
-            double pCenter = (static_cast<double>(rcTray.left) + static_cast<double>(rcTray.right)) / 2.0;
-            double sysLeftPx = (ap->sysLeftPx > static_cast<double>(rcTray.left) + 50.0) ? ap->sysLeftPx : (static_cast<double>(rcTray.right) - 469.0 * scale);
-            double trayZoneW_px = DMax(0.0, static_cast<double>(rcTray.right) - sysLeftPx);
-            // R_true ≈ 托盘区宽 + 57.5*scale（主屏实测 759 + 115 = 874px），此处预留 36px 保守安全垫确保内部右边界绝不越过红线
-            double R_use_px = DMax(100.0 * scale, trayZoneW_px + 57.5 * scale - 36.0);
-            double W_rep_px = DMax(600.0, 2.0 * (targetRightPx - pCenter) + 2.0 * R_use_px);
-            double safeMaxWDip = W_rep_px / scale;
-
-            // 3. 幂等写入：稳态（值未变且未被外部重置）绝不调用 setter，保证开关窗/恢复动画完全原生一次性完成
-            bool needWrite = false;
-            double curMaxW = (std::numeric_limits<double>::infinity)();
-            try { curMaxW = rep.MaxWidth(); } catch (...) {}
-            if (bar->lastAppliedMaxWDip < 0.0) {
-                needWrite = true;
-            } else if (std::isinf(curMaxW) || std::abs(curMaxW - safeMaxWDip) > 0.25) {
-                // 外部（如切换背景透明/XAML刷新）重置了 MaxWidth，或 targetRight 变化导致目标值改变：一次性写回固定值
-                needWrite = true;
-            }
-            if (needWrite) {
-                try { rep.MaxWidth(safeMaxWDip); } catch (...) {}
-                bar->lastAppliedMaxWDip = safeMaxWDip;
-                ProbeLog(L"FIXED-APPLY isTm=" + std::to_wstring(ap->isTmBar ? 1 : 0) + L" targetRight=" + std::to_wstring(static_cast<long>(targetRightPx)) +
-                    L" sysLeft=" + std::to_wstring(static_cast<long>(sysLeftPx)) + L" safeMaxWDip=" + std::to_wstring(safeMaxWDip));
-            }
-
-            long curMinL = 0, curMaxR = 0;
-            std::vector<ItemRect> snapCur = SnapshotRowItems(frame, scale, rcTray.left, rcTray.right, curMinL, curMaxR);
-            ULONGLONG nowT = GetTickCount64();
-            if (needWrite || (nowT - bar->lastLogTick > 4000)) {
-                bar->lastLogTick = nowT;
-                ProbeLog(L"STEADY isTm=" + std::to_wstring(ap->isTmBar ? 1 : 0) +
-                    L" maxWpx=" + std::to_wstring(static_cast<long>(std::llround(curMaxW * scale))) +
-                    L" rowSpan=[" + std::to_wstring(curMinL) + L"," + std::to_wstring(curMaxR) + L"]" +
-                    L" rowCenter=" + std::to_wstring((curMinL + curMaxR) / 2) +
-                    L" items: " + FormatSnap(snapCur));
-            }
-
-            bar->applied = true;
-            ap->ok = true;
-            ap->maxBtnRightPx = curMaxR;
-            ap->trayLeftScreenPx = static_cast<long>(std::llround(targetRightPx));
-            ap->ok = true;
-            ap->maxBtnRightPx = curMaxR;
-            ap->trayLeftScreenPx = static_cast<long>(std::llround(targetRightPx));
-        } catch (...) {
-            ap->frameDead = true;
+        auto res = std::make_shared<CreateWndResult>();
+        // 结果写入 res（堆对象，shared_ptr 持有）；只有 RunBootSync 确认完成才读取 res->hwnd
+        bool ok = RunBootSync(hTray, [res]() {
+            res->hwnd = CreateAsyncMsgWndOnCurrentThread();
+        }, 5000);
+        if (ok && res->hwnd && IsWindow(res->hwnd)) {
+            bar->hMsgWnd = res->hwnd;
+            return true;
         }
-    }
-
-    // ---------------- UI 线程回调：将指定任务栏完整还原为首次绑定时保存的原生状态 ----------------
-    static void __stdcall SlotRestoreBarProc(void* p) {
-        auto* bar = static_cast<BarState*>(p);
-        if (!bar) return;
-        try {
-            g_activeTrayHwnd = bar->hTray;
-            if (bar->rep && *bar->rep) {
-                FrameworkElement rep = *bar->rep;
-                try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
-                try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
-                try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
-            }
-            std::vector<FrameworkElement> toClear = bar->touchedBtns;
-            if (bar->frame && *bar->frame) {
-                try { CollectAppButtons(*bar->frame, toClear, 0, false); } catch (...) {}
-            }
-            for (auto& b : toClear) {
-                try { b.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
-            }
-        } catch (...) {}
-        bar->applied = false;
-        bar->hasBaseline = false;
-        bar->cleanedNativeOnce = false;
-        bar->nativeMaxW = -1.0;
-        bar->touchedBtns.clear();
-        g_frame = nullptr;
-        g_rep = nullptr;
-        ProbeLog(L"RESTORE-CLEAR: all local values cleared on tray=" + std::to_wstring(reinterpret_cast<ULONG_PTR>(bar->hTray)));
-    }
-
-    struct WorkerCtx {
-        HANDLE hTmProc = nullptr;
-        DWORD cachedTmPid = 0;
-        LONG lastTmHb = -1;
-        ULONGLONG lastTmHbTick = 0;
-        ULONGLONG lastLocateFailTick = 0;
-    };
-
-    struct EnumTrayCtx {
-        DWORD pid;
-        std::vector<HWND>* out;
-    };
-    static BOOL CALLBACK EnumSecondaryTrayProc(HWND h, LPARAM l) {
-        auto* ctx = reinterpret_cast<EnumTrayCtx*>(l);
-        if (!h || !IsWindowVisible(h)) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        if (pid != ctx->pid) return TRUE;
-        wchar_t cls[128] = {};
-        GetClassNameW(h, cls, 128);
-        if (wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-            bool dup = false;
-            for (HWND e : *ctx->out) { if (e == h) { dup = true; break; } }
-            if (!dup) ctx->out->push_back(h);
-        }
-        return TRUE;
-    }
-
-    static void CollectAllTrays(std::vector<HWND>& out) {
-        out.clear();
-        HWND hMain = FindWindowW(L"Shell_TrayWnd", nullptr);
-        if (hMain && IsWindow(hMain)) out.push_back(hMain);
-        EnumTrayCtx ctx{ GetCurrentProcessId(), &out };
-        EnumWindows(EnumSecondaryTrayProc, reinterpret_cast<LPARAM>(&ctx));
-    }
-
-    static void ReleaseBarBindingsOnly(BarState* bar) {
-        if (!bar) return;
-        bar->frame = nullptr;
-        bar->rep = nullptr;
-        bar->touchedBtns.clear();
-        bar->hasBaseline = false;
-        bar->applied = false;
-        bar->cleanedNativeOnce = false;
+        return false;
     }
 
     static void WorkerOneStep(SharedMemClient* shm, WorkerCtx* ctx) {
@@ -1026,34 +1041,25 @@ static bool g_cleanedBtnCapsOnce = false;
             DWORD curTrayPid = 0;
             if (hTrayNow) GetWindowThreadProcessId(hTrayNow, &curTrayPid);
             if (curTrayPid != GetCurrentProcessId()) {
-                // 当前进程已不是任务栏宿主（explorer 已重启），本地缓存全部作废，不再写共享内存
-                for (auto* b : g_bars) { delete b; }
                 g_bars.clear();
-                g_appliedAtomic.store(false);
                 return;
             }
             if (!shm->OpenExisting()) return;
 
             TMReserveShared* sh = shm->p;
             if (!sh) return;
-            if (sh->magic != TM_SHARED_MAGIC || sh->version != TM_SHARED_VERSION) {
-                for (auto* b : g_bars) {
-                    if (b->applied) RunOnUiThread(b->hTray, SlotRestoreBarProc, b, 4000);
-                }
-                return;
-            }
+            if (sh->magic != TM_SHARED_MAGIC || sh->version != TM_SHARED_VERSION) return;
 
             std::vector<HWND> trays;
             CollectAllTrays(trays);
 
-            // 清理已消失窗口对应的槽位（拔屏等场景）
             for (size_t i = 0; i < g_bars.size();) {
-                BarState* b = g_bars[i];
+                auto& b = g_bars[i];
                 bool found = false;
                 for (HWND h : trays) { if (h == b->hTray) { found = true; break; } }
                 if (!found || !IsWindow(b->hTray)) {
+                    // 已消失的窗口无需再写属性；若有未完成的异步 Restore 计数仍由任务结束时自行递减
                     g_bars.erase(g_bars.begin() + i);
-                    delete b;
                 } else {
                     ++i;
                 }
@@ -1062,7 +1068,6 @@ static bool g_cleanedBtnCapsOnce = false;
             InterlockedExchange(&sh->explorerPid, static_cast<LONG>(GetCurrentProcessId()));
             InterlockedIncrement(&sh->dllHeartbeat);
 
-            // 解析主程序指定的 TM 目标任务栏句柄
             LONG lo = InterlockedCompareExchange(&sh->taskbarHwndLo, 0, 0);
             LONG hi = InterlockedCompareExchange(&sh->taskbarHwndHi, 0, 0);
             ULONG_PTR hVal = (static_cast<ULONG_PTR>(static_cast<unsigned long>(hi)) << 32) | static_cast<unsigned long>(lo);
@@ -1095,112 +1100,145 @@ static bool g_cleanedBtnCapsOnce = false;
             LONG enabled = InterlockedCompareExchange(&sh->enabled, 0, 0);
             LONG reqWidth = InterlockedCompareExchange(&sh->reserveWidthPx, 0, 0);
             LONG tmLeftPx = InterlockedCompareExchange(&sh->tmLeftPx, 0, 0);
+            LONG slotSide = InterlockedCompareExchange(&sh->slotSide, 0, 0);
 
             RECT rcTargetTray{};
             if (hTargetTray) GetWindowRect(hTargetTray, &rcTargetTray);
-            bool posSane = hTargetTray && (tmLeftPx > rcTargetTray.left + 50 && tmLeftPx < rcTargetTray.right - reqWidth + 40);
+            // 位置合理性同时兼容 TM 停靠在左半区（左对齐）与右半区（默认），只要窗口整体落在任务栏水平范围内
+            bool posSane = hTargetTray &&
+                (tmLeftPx >= static_cast<LONG>(rcTargetTray.left) - 4) &&
+                (tmLeftPx + reqWidth <= static_cast<LONG>(rcTargetTray.right) + 4);
             bool wantEnable = (enabled == 1 && tmAlive && reqWidth >= 40 && reqWidth < 3000 && posSane);
 
             if (!wantEnable) {
-                bool anyRestored = false;
-                for (auto* b : g_bars) {
-                    if (b->applied || b->hasBaseline) {
-                        RunOnUiThread(b->hTray, SlotRestoreBarProc, b, 4000);
-                        anyRestored = true;
-                    }
-                    b->applied = false;
+                for (auto& b : g_bars) {
+                    DispatchRestore(b);
                 }
-                (void)anyRestored;
-                g_appliedAtomic.store(false);
-                InterlockedExchange(&sh->dllStatus, 3);
+                InterlockedExchange(&sh->dllStatus, (g_restoreOutstanding.load() <= 0) ? 3 : 4);
                 return;
             }
 
             ULONGLONG nowTick = GetTickCount64();
             bool anyApplied = false;
-            bool tmBarApplied = false;
 
-            // 同时遍历并保护每一块屏幕的任务栏（切屏时不再还原另一块屏，杜绝跨屏压图标/压日期）
             for (HWND hTray : trays) {
-                BarState* bar = nullptr;
-                for (auto* b : g_bars) { if (b->hTray == hTray) { bar = b; break; } }
+                std::shared_ptr<BarState> bar;
+                for (auto& b : g_bars) { if (b->hTray == hTray) { bar = b; break; } }
                 if (!bar) {
-                    bar = new BarState();
+                    bar = std::make_shared<BarState>();
                     bar->hTray = hTray;
                     g_bars.push_back(bar);
                 }
 
                 RECT rcTray{};
                 if (!GetWindowRect(hTray, &rcTray)) continue;
-                double scale = static_cast<double>(GetDpiForWindow(hTray)) / 96.0;
-                if (scale <= 0.1) scale = 2.0;
+                double scale = GetScaleForHwnd(hTray);
 
-                // 周期性缓存各屏托盘/时钟最左元素位置（使切屏瞬间缓存即为热数据）
                 if (bar->cachedSysLeftPx <= 0.0 || nowTick - bar->sysLeftTick > 2000) {
                     double q = QueryTraySystemLeftPx(hTray);
                     if (q > 0.0) bar->cachedSysLeftPx = q;
                     bar->sysLeftTick = nowTick;
                 }
 
-                bool isTmBar = (hTray == hTargetTray);
-                double targetRightPx = 0.0;
-                if (isTmBar) {
-                    targetRightPx = static_cast<double>(tmLeftPx) - 12.0;
-                } else {
-                    double sysL = bar->cachedSysLeftPx > 0.0 ? bar->cachedSysLeftPx : (static_cast<double>(rcTray.right) - 469.0 * scale);
-                    targetRightPx = sysL - 12.0;
+                // 处理上一帧上报的 XAML 对象失效（如切「背景透明」或 GDI/D2D 切换销毁重建窗口）
+                if (bar->frameDead.load()) {
+                    bar->frameDead.store(false);
+                    bar->frame = nullptr;
+                    bar->rep = nullptr;
+                    bar->lastLocateTryTick = 0;
+                    bar->lastPostedValid = false;
                 }
 
+                // 若绑定对象存在但句柄已失效（极端情况），直接清理重新定位
                 if (!bar->rep || !bar->frame) {
                     if (nowTick - bar->lastLocateTryTick > 2000) {
                         bar->lastLocateTryTick = nowTick;
                         LocateMainFrameForTray(hTray, bar);
                     }
-                    if (!bar->rep || !bar->frame) {
-                        continue; // 该屏暂未定位到，不影响另一块屏继续保护
-                    }
+                    if (!bar->rep || !bar->frame) continue;
                 }
 
-                BarApplyParam ap;
-                ap.bar = bar;
-                ap.isTmBar = isTmBar;
-                ap.targetRightPx = targetRightPx;
-                ap.scale = scale;
-                ap.sysLeftPx = (bar->cachedSysLeftPx > 0.0 ? bar->cachedSysLeftPx : (static_cast<double>(rcTray.right) - 469.0 * scale));
-                bool ran = RunOnUiThread(hTray, SlotApplyBarProc, &ap, 5000);
-                if (ran && ap.ok) {
-                    anyApplied = true;
-                    if (isTmBar) {
-                        tmBarApplied = true;
-                        InterlockedExchange(&sh->slotLeftScreen, ap.maxBtnRightPx);
-                        InterlockedExchange(&sh->slotTrayLeft, ap.trayLeftScreenPx);
-                    }
-                } else if (ap.frameDead) {
-                    ReleaseBarBindingsOnly(bar);
-                    bar->lastLocateTryTick = 0;
+                if (!EnsureBarMsgWindow(hTray, bar, nowTick)) continue;
+
+                bool isTmBar = (hTray == hTargetTray);
+                double sysLeftPx = bar->cachedSysLeftPx > 0.0 ? bar->cachedSysLeftPx : (static_cast<double>(rcTray.right) - kSysTrayFallbackDip * scale);
+                int mode = 0;
+                double targetBoundaryPx = 0.0;
+                if (isTmBar && slotSide == 1) {
+                    // 左对齐分支：TM 在左侧，左保护红线 = TM 右边缘 + 间距（DIP 换算像素）
+                    mode = 1;
+                    targetBoundaryPx = static_cast<double>(tmLeftPx + reqWidth) + kGapDip * scale;
+                } else if (isTmBar) {
+                    // 右侧默认分支：右保护红线 = TM 左边缘 - 间距
+                    mode = 0;
+                    targetBoundaryPx = static_cast<double>(tmLeftPx) - kGapDip * scale;
+                } else {
+                    // 无 TM 屏：保护本屏托盘/时钟
+                    mode = 0;
+                    targetBoundaryPx = sysLeftPx - kGapDip * scale;
                 }
+
+                // 低频触发 + 输入变化即时触发：
+                //   稳态下仅每 kSteadyCheckMs（1 秒）自检一次 MaxWidth 是否被外部重置；其余时刻不投递任何任务
+                bool neverApplied = !bar->applied.load();
+                bool inputChanged = !bar->lastPostedValid
+                    || bar->lastPostedTargetPx != targetBoundaryPx
+                    || bar->lastPostedMode != mode
+                    || bar->lastPostedIsTm != isTmBar
+                    || bar->lastPostedScale != scale
+                    || bar->lastPostedSysLeftPx != sysLeftPx
+                    || bar->lastPostedTrayRect.left != rcTray.left
+                    || bar->lastPostedTrayRect.top != rcTray.top
+                    || bar->lastPostedTrayRect.right != rcTray.right
+                    || bar->lastPostedTrayRect.bottom != rcTray.bottom;
+                bool steadyDue = (nowTick - bar->lastPostApplyTick >= kSteadyCheckMs);
+
+                if ((neverApplied || inputChanged || steadyDue) && !bar->applyInFlight.load()) {
+                    auto task = std::make_shared<ApplyTask>(bar, bar->frame, bar->rep,
+                        targetBoundaryPx, sysLeftPx, scale, mode);
+                    bar->applyInFlight.store(true);
+                    if (PostTaskAsync(bar->hMsgWnd, task)) {
+                        bar->lastPostedValid = true;
+                        bar->lastPostedTargetPx = targetBoundaryPx;
+                        bar->lastPostedMode = mode;
+                        bar->lastPostedIsTm = isTmBar;
+                        bar->lastPostedScale = scale;
+                        bar->lastPostedSysLeftPx = sysLeftPx;
+                        bar->lastPostedTrayRect = rcTray;
+                        bar->lastPostApplyTick = nowTick;
+                        if (isTmBar) {
+                            InterlockedExchange(&sh->slotLeftScreen, static_cast<LONG>(std::llround(targetBoundaryPx)));
+                            InterlockedExchange(&sh->slotTrayLeft, static_cast<LONG>(std::llround(sysLeftPx)));
+                        }
+                    } else {
+                        bar->applyInFlight.store(false);
+                        bar->hMsgWnd = nullptr;
+                        bar->lastMsgWndTryTick = 0;
+                    }
+                }
+                if (bar->applied.load()) anyApplied = true;
             }
 
-            g_appliedAtomic.store(anyApplied);
-            InterlockedExchange(&sh->dllStatus, (tmBarApplied || anyApplied) ? 2 : 4);
+            InterlockedExchange(&sh->dllStatus, anyApplied ? 2 : 4);
         } catch (...) {}
     }
 
     static DWORD WINAPI ReserveWorkerThread(LPVOID) {
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-        SharedMemClient* shm = new SharedMemClient();
-        WorkerCtx* ctx = new WorkerCtx();
-
+        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        (void)hrCo;
+        auto shm = std::make_unique<SharedMemClient>();
+        auto ctx = std::make_unique<WorkerCtx>();
         for (;;) {
-            Sleep(250);
+            Sleep(kWorkerLoopSleepMs);
             try {
-                WorkerOneStep(shm, ctx);
+                WorkerOneStep(shm.get(), ctx.get());
             } catch (...) {}
         }
+        CoUninitialize();
         return 0;
     }
 
-    // ---------------- TAP COM 对象与 ixde 接入 ----------------
+    // ---------------- TAP COM 对象（标准外部 IXDE 激活入口，无 DLL 自注入） ----------------
     class TapObject : public winrt::implements<TapObject, IObjectWithSite, winrt::non_agile> {
     public:
         HRESULT STDMETHODCALLTYPE SetSite(IUnknown* pUnkSite) override try {
@@ -1243,37 +1281,6 @@ static bool g_cleanedBtnCapsOnce = false;
             return S_OK;
         }
     };
-
-    using PFN_IXDE = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWSTR);
-
-    static HRESULT SafeCallIxde(PFN_IXDE fn, const wchar_t* loc) {
-        HRESULT hr = E_FAIL;
-        __try {
-            hr = fn(L"VisualDiagConnection1", GetCurrentProcessId(), L"", loc, CLSID_TMReserveTap, nullptr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            hr = static_cast<HRESULT>(0xE0000002);
-        }
-        return hr;
-    }
-
-    static DWORD WINAPI InitThreadProc(LPVOID) {
-        Sleep(400);
-        CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-
-        winrt::com_ptr<IClassFactory> factory = winrt::make_self<SimpleFactory<TapObject>>();
-        DWORD cookie = 0;
-        CoRegisterClassObject(CLSID_TMReserveTap, factory.get(), CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cookie);
-
-        HMODULE wux = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!wux) return 1;
-        auto ixde = reinterpret_cast<PFN_IXDE>(GetProcAddress(wux, "InitializeXamlDiagnosticsEx"));
-        if (!ixde) return 1;
-
-        wchar_t location[MAX_PATH]{};
-        GetModuleFileNameW(g_hModule, location, MAX_PATH);
-        SafeCallIxde(ixde, location);
-        return 0;
-    }
 } // namespace
 
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv) try {
@@ -1294,10 +1301,9 @@ STDAPI DllCanUnloadNow() {
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        // 外部 InitializeXamlDiagnosticsEx 负责通过 COM 激活加载，本模块严禁在 DllMain 内自起线程自注入
         g_hModule = hModule;
         DisableThreadLibraryCalls(hModule);
-        HANDLE hThread = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
-        if (hThread) CloseHandle(hThread);
     }
     return TRUE;
 }

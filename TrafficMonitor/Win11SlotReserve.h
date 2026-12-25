@@ -1,7 +1,8 @@
 ﻿#pragma once
 #include <Windows.h>
 
-// 与 TrafficMonitor.exe 同目录下的 TMTaskbarReserve.dll 配套的共享内存通信与自动注入封装。
+// 与 TrafficMonitor.exe 同目录下的 TMTaskbarReserve.dll 配套的共享内存通信与加载协调封装。
+// 加载方式：由本外部进程直接调用系统导出 InitializeXamlDiagnosticsEx 注入 TAP，不使用 CreateRemoteThread。
 // 工作原理（纯原生槽位预留，不精简、不隐藏、不改系统任务栏合并设置、不剪任务栏背景）：
 //  1. TM 任务栏窗口仍按官方原版逻辑紧贴系统通知区左侧摆放；
 //  2. 本协调器把 TM 窗口的真实屏幕左边界与宽度通过共享内存传给 explorer 内的模块，
@@ -14,7 +15,7 @@ public:
     ~CWin11SlotReserve();
 
     // 每次任务栏位置调整周期调用（UI 线程安全，不阻塞）
-    void Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell);
+    void Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bool tmOnLeft = false);
 
     // 主动关闭预留并等待模块还原（幂等，可多次调用）
     void Release();

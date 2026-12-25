@@ -189,6 +189,7 @@ struct MainConfigData
     int m_transparency{ 100 };          //窗口透明度
     bool m_show_more_info{ false };     //显示更多信息
     bool m_show_task_bar_wnd{ false };  //显示任务栏窗口
+    bool win11_slot_reserve{ true };    //Win11 原生槽位预留（[config] win11_slot_reserve），默认开启
     bool m_hide_main_window;            //隐藏主窗口
     //bool m_tbar_show_cpu_memory;      //任务栏窗口显示CPU和内存利用率
 

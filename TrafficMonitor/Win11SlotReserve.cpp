@@ -1,6 +1,12 @@
 ﻿#include "stdafx.h"
 #include "Win11SlotReserve.h"
+#include <objbase.h>
+#include <sddl.h>
+#include <securitybaseapi.h>
 #include <atomic>
+
+#pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "ole32.lib")
 
 namespace {
 #pragma pack(push, 4)
@@ -21,12 +27,35 @@ namespace {
         volatile LONG tmHeartbeat;
         volatile LONG taskbarHwndLo;   //目标任务栏窗口句柄低 32 位（主屏 Shell_TrayWnd 或副屏 Shell_SecondaryTrayWnd）
         volatile LONG taskbarHwndHi;   //目标任务栏窗口句柄高 32 位
+        volatile LONG slotSide;        //TM 停靠侧向：0 = 任务栏右侧（默认），1 = 任务栏左侧（左对齐分支）
     };
 #pragma pack(pop)
 
     const LONG TM_SHARED_MAGIC_LOCAL = 0x54524D53;
-    const LONG TM_SHARED_VERSION_LOCAL = 3;
+    const LONG TM_SHARED_VERSION_LOCAL = 5;
+
+    // 与 TMTaskbarReserve.dll 中 DllGetClassObject 导出的 TAP COM 类 CLSID 严格一致
+    const CLSID CLSID_TMReserveTapLocal =
+        {0xb4e29a10, 0x6f3c, 0x4a5d, {0x9e, 0x12, 0x3c, 0x7a, 0x8b, 0x9d, 0x0e, 0x5f}};
+
+    using PFN_IXDE = HRESULT(WINAPI*)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, CLSID, LPCWSTR);
+
     std::atomic<long> g_injectingFlag{0};
+
+    // 独立 SEH 包装函数：内部不含需要析构的 C++ 对象，避免 C2712
+    HRESULT CallIxdeSafe(PFN_IXDE fn, LPCWSTR connName, DWORD targetPid, LPCWSTR dllPath)
+    {
+        HRESULT hr = E_FAIL;
+        __try
+        {
+            hr = fn(connName, targetPid, L"", dllPath, CLSID_TMReserveTapLocal, nullptr);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            hr = static_cast<HRESULT>(0xE0000002);
+        }
+        return hr;
+    }
 }
 
 CWin11SlotReserve::~CWin11SlotReserve()
@@ -51,10 +80,28 @@ bool CWin11SlotReserve::EnsureSharedMem()
 
     DWORD sid = 0;
     ::ProcessIdToSessionId(::GetCurrentProcessId(), &sid);
-    std::wstring name = L"Local\\TMReserveShared_v3_S" + std::to_wstring(sid);
+    std::wstring name = L"Local\\TMReserveShared_v5_S" + std::to_wstring(sid);
 
-    HANDLE hMap = ::CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(TMReserveSharedLocal), name.c_str());
-    DWORD createErr = ::GetLastError();   // 必须在 CreateFileMappingW 后立刻保存，避免后续调用覆盖 GetLastError
+    // Medium IL 兼容安全描述符（修复 Standard 版在 UAC 管理员权限下运行时的权限问题）：
+    //   DACL：允许 SYSTEM、Administrators 与 Everyone 完全访问，任何运行级别的 explorer 均可打开并映射；
+    //   Mandatory Label：显式设为 Medium（S-1-16-8192），使 High IL 创建的内核对象不被 MIC 阻止 Medium IL 进程写入。
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    LPSECURITY_ATTRIBUTES pSa = nullptr;
+    if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)S:(ML;;;;;S-1-16-8192)",
+            SDDL_REVISION_1, &pSd, nullptr) && pSd)
+    {
+        sa.nLength = sizeof(sa);
+        sa.lpSecurityDescriptor = pSd;
+        sa.bInheritHandle = FALSE;
+        pSa = &sa;
+    }
+
+    HANDLE hMap = ::CreateFileMappingW(INVALID_HANDLE_VALUE, pSa, PAGE_READWRITE, 0, sizeof(TMReserveSharedLocal), name.c_str());
+    DWORD createErr = ::GetLastError();
+    if (pSd)
+        ::LocalFree(pSd);
     if (!hMap)
         return false;
 
@@ -106,54 +153,74 @@ bool CWin11SlotReserve::CheckDllAliveAndMaybeInject(DWORD trayPid)
     if (::GetFileAttributesW(dllPath.c_str()) == INVALID_FILE_ATTRIBUTES)
         return false;
 
+    // 目标 PID 统一锚定主屏 Shell_TrayWnd 所属 explorer 进程（多显示器下主副屏任务栏同属该进程）
+    DWORD targetPid = trayPid;
+    HWND hMainTray = ::FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (hMainTray)
+    {
+        DWORD pidMain = 0;
+        ::GetWindowThreadProcessId(hMainTray, &pidMain);
+        if (pidMain)
+            targetPid = pidMain;
+    }
+
     ULONGLONG now = ::GetTickCount64();
-    if (now - m_lastInjectTick >= 5000)
+    if (now - m_lastInjectTick >= 8000)
     {
         long expected = 0;
         if (!g_injectingFlag.compare_exchange_strong(expected, 1))
             return false;
         m_lastInjectTick = now;
+
         struct Param { std::wstring path; DWORD pid; };
-        auto* p = new Param{ dllPath, trayPid };
+        auto* p = new Param{ dllPath, targetPid };
         HANDLE hJob = ::CreateThread(nullptr, 0, [](LPVOID raw) -> DWORD {
             auto* pp = reinterpret_cast<Param*>(raw);
             std::wstring path = pp->path;
             DWORD pid = pp->pid;
             delete pp;
 
-            HANDLE hProc = ::OpenProcess(PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ, FALSE, pid);
-            if (hProc)
+            HRESULT hrCo = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            bool coOk = (hrCo == S_OK || hrCo == S_FALSE);
+
+            // 仅加载系统 Windows.UI.Xaml.dll 以取得导出的 InitializeXamlDiagnosticsEx 函数指针，进程内缓存不释放
+            static HMODULE s_wux = ::LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            static PFN_IXDE s_ixde = s_wux
+                ? reinterpret_cast<PFN_IXDE>(::GetProcAddress(s_wux, "InitializeXamlDiagnosticsEx"))
+                : nullptr;
+
+            if (s_ixde)
             {
-                size_t bytes = (path.size() + 1) * sizeof(wchar_t);
-                LPVOID buf = ::VirtualAllocEx(hProc, nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-                if (buf)
-                {
-                    SIZE_T wr = 0;
-                    if (::WriteProcessMemory(hProc, buf, path.c_str(), bytes, &wr))
-                    {
-                        auto fnLoad = reinterpret_cast<LPTHREAD_START_ROUTINE>(::GetProcAddress(::GetModuleHandleW(L"kernel32.dll"), "LoadLibraryW"));
-                        if (fnLoad)
-                        {
-                            HANDLE ht = ::CreateRemoteThread(hProc, nullptr, 0, fnLoad, buf, 0, nullptr);
-                            if (ht) { ::WaitForSingleObject(ht, 10000); ::CloseHandle(ht); }
-                        }
-                    }
-                    ::VirtualFreeEx(hProc, buf, 0, MEM_RELEASE);
-                }
-                ::CloseHandle(hProc);
+                wchar_t fullPath[MAX_PATH] = {};
+                DWORD len = ::GetFullPathNameW(path.c_str(), MAX_PATH, fullPath, nullptr);
+                LPCWSTR dllFull = (len > 0 && len < MAX_PATH) ? fullPath : path.c_str();
+
+                // Windows.UI.Xaml.dll 内置默认诊断通道名为 VisualDiagConnection（1 号连接 VisualDiagConnection1），
+                // InitializeXamlDiagnosticsEx 按连接名在 IConnectionManager 中查表，必须使用内置名才能命中目标进程诊断服务。
+                std::wstring connName = L"VisualDiagConnection1";
+
+                // 外部进程直接调用 InitializeXamlDiagnosticsEx，系统负责在目标 explorer PID 中加载 TAP DLL
+                // 并通过 COM 创建 CLSID_TMReserveTap 实例（DllGetClassObject -> IObjectWithSite::SetSite）。
+                (void)CallIxdeSafe(s_ixde, connName.c_str(), pid, dllFull);
             }
+
+            if (coOk)
+                ::CoUninitialize();
             g_injectingFlag.store(0);
             return 0;
         }, p, 0, nullptr);
         if (hJob)
             ::CloseHandle(hJob);
         else
+        {
+            delete p;
             g_injectingFlag.store(0);
+        }
     }
     return false;
 }
 
-void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell)
+void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bool tmOnLeft)
 {
     if (!enable || !hwndTmWnd || !::IsWindow(hwndTmWnd) || !hTaskbarShell)
     {
@@ -172,7 +239,6 @@ void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell)
 
     RECT rcTray{};
     bool trayOk = (::GetWindowRect(hTaskbarShell, &rcTray) != FALSE);
-    // 只有 TM 窗口确实处于目标任务栏矩形内时才认为落位有效；重建过程中未落位的临时坐标绝不传给模块
     bool tmInsideTray = trayOk &&
         rcWnd.top >= rcTray.top - 20 && rcWnd.bottom <= rcTray.bottom + 20 &&
         rcWnd.left >= rcTray.left && rcWnd.right <= rcTray.right + 20;
@@ -199,11 +265,11 @@ void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell)
         InterlockedExchange(&sh->tmTopPx, static_cast<LONG>(rcWnd.top));
         InterlockedExchange(&sh->taskbarHwndLo, static_cast<LONG>(reinterpret_cast<ULONG_PTR>(hTaskbarShell) & 0xFFFFFFFFull));
         InterlockedExchange(&sh->taskbarHwndHi, static_cast<LONG>((reinterpret_cast<ULONG_PTR>(hTaskbarShell) >> 32) & 0xFFFFFFFFull));
+        InterlockedExchange(&sh->slotSide, tmOnLeft ? 1 : 0);
         m_hasValidSlot = true;
     }
     else if (!m_hasValidSlot)
     {
-        // 窗口尚未落位且从未有过合法槽位坐标：暂不开预留，等下一次周期窗口落位后再开启
         InterlockedExchange(&sh->enabled, 0);
         return;
     }
@@ -231,7 +297,6 @@ void CWin11SlotReserve::Release()
     InterlockedExchange(&sh->enabled, 0);
     InterlockedIncrement(&sh->tmHeartbeat);
 
-    // 最多等待 1.5 秒确认 explorer 内模块已还原排布属性
     for (int i = 0; i < 30; ++i)
     {
         LONG st = InterlockedCompareExchange(&sh->dllStatus, 0, 0);
