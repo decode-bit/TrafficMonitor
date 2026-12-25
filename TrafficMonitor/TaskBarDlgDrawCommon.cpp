@@ -596,8 +596,77 @@ void CTaskBarDlgDrawCommonWindowSupport::CDWriteHelper::SetFont(HFONT h_font)
             static_cast<DWRITE_FONT_WEIGHT>(m_last_font.lfWeight);
         auto dwrite_font_style =
             m_last_font.lfItalic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
-        ThrowIfFailed<CDWriteException>(
-            CDWriteSupport::GetFactory()->CreateTextFormat(
+
+        // 修复 Direct2D 下带字重后缀的自定义字体（如 "OPPO Sans 4.0 Medium"）失效回退默认字体的问题：
+        // GDI 支持按实例全名（家族名 + Medium/SemiBold 等字重名）匹配字体，而 DirectWrite 的
+        // CreateTextFormat 只接受家族名（如 "OPPO Sans 4.0"），传实例名会因找不到家族而静默回退。
+        // 此处先用系统字体集合判断原名称是否为有效家族名；若不是，则通过官方 GDI 互操作接口
+        // IDWriteGdiInterop::CreateFontFromLOGFONT 解析出 GDI 实际对应的家族名与字重后再创建。
+        auto p_factory = CDWriteSupport::GetFactory();
+        std::wstring family_name{ static_cast<LPCWSTR>(theApp.m_taskbar_data.font.name) };
+        auto font_weight = dwrite_font_weight;
+
+        ComPtr<IDWriteFontCollection> p_font_collection{};
+        if (SUCCEEDED(p_factory->GetSystemFontCollection(&p_font_collection, FALSE)) &&
+            p_font_collection != nullptr)
+        {
+            UINT32 family_index = 0;
+            BOOL font_exists = FALSE;
+            HRESULT hr_find = p_font_collection->FindFamilyName(
+                family_name.c_str(), &family_index, &font_exists);
+            if (!(SUCCEEDED(hr_find) && font_exists))
+            {
+                ComPtr<IDWriteGdiInterop> p_gdi_interop{};
+                ComPtr<IDWriteFont> p_dw_font{};
+                if (SUCCEEDED(p_factory->GetGdiInterop(&p_gdi_interop)) &&
+                    p_gdi_interop != nullptr &&
+                    SUCCEEDED(p_gdi_interop->CreateFontFromLOGFONT(&m_last_font, &p_dw_font)) &&
+                    p_dw_font != nullptr)
+                {
+                    ComPtr<IDWriteFontFamily> p_font_family{};
+                    ComPtr<IDWriteLocalizedStrings> p_family_names{};
+                    if (SUCCEEDED(p_dw_font->GetFontFamily(&p_font_family)) &&
+                        p_font_family != nullptr &&
+                        SUCCEEDED(p_font_family->GetFamilyNames(&p_family_names)) &&
+                        p_family_names != nullptr)
+                    {
+                        UINT32 name_count = p_family_names->GetCount();
+                        for (UINT32 i = 0; i < name_count; ++i)
+                        {
+                            UINT32 str_len = 0;
+                            if (FAILED(p_family_names->GetStringLength(i, &str_len)) || str_len == 0)
+                                continue;
+                            std::wstring candidate(str_len + 1, L'\0');
+                            if (FAILED(p_family_names->GetString(i, &candidate[0], str_len + 1)))
+                                continue;
+                            candidate.resize(str_len);
+                            UINT32 cand_index = 0;
+                            BOOL cand_exists = FALSE;
+                            if (SUCCEEDED(p_font_collection->FindFamilyName(
+                                    candidate.c_str(), &cand_index, &cand_exists)) && cand_exists)
+                            {
+                                family_name = candidate;
+                                font_weight = p_dw_font->GetWeight();
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        HRESULT hr_create = p_factory->CreateTextFormat(
+            family_name.c_str(),
+            NULL,
+            font_weight,
+            dwrite_font_style,
+            DWRITE_FONT_STRETCH_NORMAL,
+            abs_font_height_f,
+            L"",
+            &m_p_text_format);
+        if (FAILED(hr_create) || m_p_text_format == nullptr)
+        {
+            hr_create = p_factory->CreateTextFormat(
                 theApp.m_taskbar_data.font.name,
                 NULL,
                 dwrite_font_weight,
@@ -605,7 +674,10 @@ void CTaskBarDlgDrawCommonWindowSupport::CDWriteHelper::SetFont(HFONT h_font)
                 DWRITE_FONT_STRETCH_NORMAL,
                 abs_font_height_f,
                 L"",
-                &m_p_text_format),
+                &m_p_text_format);
+        }
+        ThrowIfFailed<CDWriteException>(
+            hr_create,
             TRAFFICMONITOR_ERROR_STR("Create D2D1 Text Format failed."));
 
         m_h_last_font = h_font;

@@ -119,6 +119,7 @@ jobs:
   build_lite:
     name: Build Lite x64
     runs-on: windows-2022
+    if: github.ref == 'refs/heads/master'
     needs: [ build_slot ]
     steps:
       - uses: actions/checkout@v4
@@ -166,7 +167,7 @@ jobs:
   publish_release:
     name: Publish Release Assets
     runs-on: windows-2022
-    if: ${{ always() && (needs.build_standard.result == 'success' || needs.build_lite.result == 'success') }}
+    if: ${{ always() && github.ref == 'refs/heads/master' && (needs.build_standard.result == 'success' || needs.build_lite.result == 'success') }}
     needs: [ build_standard, build_lite ]
     steps:
       - name: Download Standard Artifact
