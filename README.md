@@ -36,6 +36,7 @@
 | 任务栏占满时的排布 | 按钮直接伸进 TM 底下重叠 | 仅在按钮群即将越过 TM 左侧安全线时，才由 Windows 原生紧凑规则压缩宽度避让；关窗减少后由系统原生动画一次性恢复 |
 | 系统任务栏合并设置（`TaskbarGlomLevel`） | — | **完全不修改** |
 | 退出 / 异常崩溃后 | — | **1~2 秒内自动清除全部修改**，任务栏按钮恢复原样；重启软件自动恢复预留 |
+| Direct2D 渲染下自定义字体 | 名称带字重后缀的字体（如 `OPPO Sans 4.0 Medium`）被当作家族名传给 DirectWrite，找不到家族后静默回退成默认微软雅黑 | **修复字体解析**：先校验是否为有效 DirectWrite 家族名；不是则经官方 GDI 互操作接口解析出真实家族名与字重（Medium→500、SemiBold→600 等），D2D 与 GDI 字形一致；普通字体行为不变 |
 
 ## 下载与安装
 
@@ -79,6 +80,11 @@ win11_slot_reserve = 0
    - **双屏统一保护、无 TM 屏自动纯原生**：公式对主屏与副屏、有 TM 与无 TM 屏通用——无 TM 屏计算出的 `MaxWidth` 大于或等于本屏任务栏宽度，自然形同不设限，按钮完全按 Windows 原生居中排布（仅保留不越系统托盘/时钟边界的兜底上限）。主副屏切换时各自独立维护，互不干扰。
    - **退出即彻底还原**：关闭「显示任务栏窗口」、退出 TM 或 TM 被强制结束（约 2 秒心跳超时）时，模块对所有曾接管的屏幕执行 `ClearValue`，清除 `MaxWidth` 等全部本地修改，任务栏立即恢复纯原生状态。
 
+
+3. **Direct2D 下自定义字体解析修复（`TrafficMonitor/TaskBarDlgDrawCommon.cpp`）**
+   原版 `CDWriteHelper::SetFont` 直接把任务栏 `font.name` 作为字体家族名传给 `IDWriteFactory::CreateTextFormat`。对于可变字体（Variable Font）或单文件多字重字体，GDI 枚举出的字体名称往往带有字重后缀（如 `OPPO Sans 4.0 Medium`、`OPPO Sans 4.0 SemiBold`），而 DirectWrite 中的家族名（Family Name）仅为 `OPPO Sans 4.0`，`Medium` 只是 `wght=500` 的命名实例。因此原版在 GDI 下显示正常，切到 Direct2D 后因找不到该「家族」而静默回退为系统默认字体（微软雅黑）。
+   本 Fork 在创建 `TextFormat` 前先通过 `IDWriteFontCollection::FindFamilyName` 检查原名称是否为 DirectWrite 有效家族名：若是（绝大多数普通字体）则完全保持原版参数不变；若不是，则调用微软官方 `IDWriteGdiInterop::CreateFontFromLOGFONT` 将 GDI `LOGFONT` 解析为实际匹配的 `IDWriteFont`，提取其所在家族的可识别名称（再次经 `FindFamilyName` 校验）与真实字重 `GetWeight()` 传入 `CreateTextFormat`，解析失败时再回退原版参数兜底。全程仅调用系统 COM 接口，不新增任何外部依赖或链接库。任务栏窗口因切「背景透明」、GDI/D2D 切换等重建时会自动走同一修复逻辑。
+
 ## 已知限制与适用范围
 
 - 默认在**任务栏窗口位于右侧（贴近系统通知区/托盘左侧）**时启用预留；若手动开启「任务栏窗口在左侧显示」，为避免干扰左侧排布会自动停用预留。
@@ -88,7 +94,7 @@ win11_slot_reserve = 0
 ## 参与共建与上游关系
 
 - 欢迎通过本仓库的 [Issues](https://github.com/decode-bit/TrafficMonitor/issues) 反馈问题或提交 PR。
-- 作者 `zhongyang219` 及其贡献者拥有原版代码的全部版权与荣誉。其中「Win11 任务栏识别兜底」属于纯 Win32 通用 bug 修复，非常欢迎上游直接采纳；「任务栏槽位预留」因涉及 explorer 内 XAML 排布调整，暂以独立 Fork 形式维护，供社区自由使用与参考。
+- 作者 `zhongyang219` 及其贡献者拥有原版代码的全部版权与荣誉。「Win11 任务栏识别兜底」与「Direct2D 自定义字体解析修复」均为独立、通用的显示层 bug 修复（改动范围小、不依赖外部组件）；「任务栏槽位预留」因涉及 explorer 内 XAML 排布调整，以独立 Fork 形式维护，供社区自由使用与参考。所有改动仅发布于本 Fork，不向原作者提交 PR 或 Issue。
 - 云端自动编译：推送到 `master` 后，GitHub Actions 工作流 [`.github/workflows/build-avoid.yml`](.github/workflows/build-avoid.yml) 会自动编译槽位 DLL、Standard x64 与 Lite x64，并自动更新 `v1.86-avoid` Release 页面。
 
 ---

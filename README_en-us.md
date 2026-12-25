@@ -32,6 +32,7 @@ Tested on Windows 11 Build 26300.9974 at 3840×2160 (200% DPI scaling).
 | When taskbar becomes crowded | Buttons extend underneath TM and overlap | Only when buttons would cross the safety line before TM does Windows' native compact layout compress labels; closing windows restores them via native one-shot XAML animations |
 | System combine setting (`TaskbarGlomLevel`) | — | **Never modified** |
 | Exit / crash recovery | — | **Restores original taskbar layout within 1–2 seconds** (even after force-killing TrafficMonitor) |
+| Custom fonts under Direct2D rendering | Face names carrying a weight suffix (e.g. `OPPO Sans 4.0 Medium`) are passed directly as a DirectWrite family name; when not found, DirectWrite silently falls back to the default font (Microsoft YaHei) | **Fixed font resolution**: first checks whether the name is a valid DirectWrite family; if not, resolves the real family name and weight via Microsoft's `IDWriteGdiInterop::CreateFontFromLOGFONT` (Medium→500, SemiBold→600, etc.), matching GDI glyphs. Regular fonts keep original behavior |
 
 ## Download & Installation
 
@@ -71,6 +72,11 @@ Save and restart TrafficMonitor (`1` is the default, enabled).
    - **Dual-monitor aware**: The same formula applies to primary and secondary taskbars (`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`). A display without TM computes a `MaxWidth` >= its own screen width, naturally degrading to pure native centering; secondary buttons never get pushed to the far left or ellipsized when unneeded.
    - On normal exit, window close, or forced termination (~2s heartbeat timeout), a watchdog calls `ClearValue` on `MaxWidth` for every touched taskbar so native XAML bindings and centering take over cleanly.
 
+
+3. **Direct2D Custom Font Resolution Fix (`TrafficMonitor/TaskBarDlgDrawCommon.cpp`)**:
+   In upstream, `CDWriteHelper::SetFont` passes `font.name` directly as the family name to `IDWriteFactory::CreateTextFormat`. For variable fonts or multi-weight single-file fonts, the GDI face name often includes a weight suffix (such as `OPPO Sans 4.0 Medium` or `OPPO Sans 4.0 SemiBold`), whereas the DirectWrite family name is only `OPPO Sans 4.0` and `Medium` is just a named instance at `wght=500`. Consequently, GDI renders the font properly while Direct2D fails to find that "family" and silently falls back to the default font (Microsoft YaHei).
+   This fork checks `IDWriteFontCollection::FindFamilyName` before creating the `TextFormat`: if the configured name is already a valid DirectWrite family (true for most standard fonts), the original parameters are used unchanged. Otherwise it calls `IDWriteGdiInterop::CreateFontFromLOGFONT` to resolve the matching `IDWriteFont`, retrieves its family name (verified against `FindFamilyName`) and real `GetWeight()`, and passes them to `CreateTextFormat` (falling back to the original parameters on failure). It uses only built-in Windows COM interfaces—no extra libraries or dependencies—and automatically applies whenever the taskbar window is recreated (e.g. toggling background transparency or switching GDI/D2D).
+
 ## Known Limitations
 
 - Slot reservation activates when the taskbar window is positioned on the **right side (next to the notification area)**. Left-side taskbar mode automatically disables reservation to avoid interference.
@@ -79,7 +85,7 @@ Save and restart TrafficMonitor (`1` is the default, enabled).
 ## Contributing & Upstream Credit
 
 - Issues and PRs are welcome in [this repository](https://github.com/decode-bit/TrafficMonitor/issues).
-- Full credit and copyright for the original software belong to **zhongyang219** and all upstream contributors. The Win11 detection fallback is a clean Win32-only fix suitable for upstream adoption, while the native slot reservation is maintained here as an optional fork feature.
+- Full credit and copyright for the original software belong to **zhongyang219** and all upstream contributors. Both the Win11 taskbar detection fallback and the Direct2D custom font resolution fix are small, self-contained compatibility fixes; the native slot reservation is maintained as an independent fork feature. All changes are published solely in this fork (no PRs or issues are filed against upstream).
 
 ---
 

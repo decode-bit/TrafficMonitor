@@ -203,11 +203,12 @@ jobs:
           5. 占满才原生紧凑避让、关窗一次性恢复不蠕动、双屏都原生居中：只有窗口多到原生排布会越过安全线（即将碰 TM）时，才触发 Windows 原生紧凑规则缩短标签，按钮右边缘绝不压 TM；窗口关闭减少时由系统原生一次性动画恢复全词居中，无蠕动无弹跳。切到副屏显示 TM 时，副屏按钮同样正中心原生居中全词（不被挤到左边），TM 与副屏时钟保持清晰间距；无 TM 的另一块屏 MaxWidth 自动退化为满宽，100% 纯原生。
           6. 切「背景透明」不复发重叠、退出彻底还原：切换「背景透明」触发任务栏窗口销毁重建后，模块不依赖易漂移的旧基线，只按实时 TM 槽位计算固定上限并 250ms 自纠正外部重置，绝不再次重叠。关闭「显示任务栏窗口」、退出程序或被强制结束（约 2 秒内），两块屏全部 ClearValue 还原为纯原生设置，模块不写任何临时诊断文件。
           7. 可选配置开关：默认开启。如需恢复完全原版摆放，可在 config.ini 的 [config] 下添加 win11_slot_reserve = 0 并重启程序。
+          8. 修复 Direct2D 下自定义字体失效（静默回退微软雅黑）：修复原版切换到 Direct2D 渲染后，名称带字重后缀的自定义字体（如 `OPPO Sans 4.0 Medium`、`OPPO Sans 4.0 SemiBold` 及其他可变字体 Medium/Light 等实例）因被直接当作 DirectWrite 家族名而找不到、静默回退成默认微软雅黑的问题。现在先校验是否为有效家族名，不是则通过系统官方 GDI 互操作接口（`IDWriteGdiInterop::CreateFontFromLOGFONT`）解析出真实家族名与字重再创建字体格式，使 Direct2D 的字形与粗细同 GDI 一致；普通字体行为不变，切「背景透明」或 GDI/D2D 重建窗口后同样有效，且不新增任何依赖。
 
           使用说明：
           - Standard 版含温度监控接口（推荐），Lite 版不含温度接口。请务必整包解压，保证 TMTaskbarReserve.dll 与 TrafficMonitor.exe 在同一目录！
           - 在 Windows 11 任务栏设置中打开「显示任务栏窗口」即可看到效果（需确保任务栏窗口位于右侧靠近通知区，这是原版默认位置）。
-          - 源码基线：zhongyang219/TrafficMonitor 官方原版（commit 930f175），仅新增原生槽位预留模块，未改动任何原版显示与避让代码。
+          - 源码基线：zhongyang219/TrafficMonitor 官方原版（commit 930f175），仅新增原生槽位预留模块并修复任务栏 Direct2D 自定义字体解析兼容问题，其余原版显示与避让代码保持不变。
           "@
           $existing = $null
           try { $existing = gh release view $tag --json tagName 2>$null } catch {}
