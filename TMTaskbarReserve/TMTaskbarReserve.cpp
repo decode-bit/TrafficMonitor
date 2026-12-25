@@ -365,6 +365,7 @@ static bool g_cleanedBtnCapsOnce = false;
         double cachedReserveRpx = 0.0;    // 实测推算的 TaskbarCollapsibleLayout 右侧系统区预留宽 R（像素）
         double cachedSysFrameX = 0.0;     // 实测 SystemTray.SystemTrayFrame 屏幕左边缘
         double cachedSysFrameW = 0.0;     // 实测 SystemTray.SystemTrayFrame 屏幕宽度
+        double lastAppliedMaxWDip = -1.0;    // 上次写入 rep 的固定 MaxWidth（DIP），稳态用于幂等判断
     };
     static std::vector<BarState*> g_bars;
 
@@ -663,6 +664,7 @@ static bool g_cleanedBtnCapsOnce = false;
             bar->marginFixDip = 0.0;
             bar->marginCenterFixDip = 0.0;
             bar->cleanedNativeOnce = false;
+        bar->lastAppliedMaxWDip = -1.0;
             g_frame = nullptr;
             g_rep = nullptr;
             g_hasFrameAtomic.store(false);
@@ -841,121 +843,12 @@ static bool g_cleanedBtnCapsOnce = false;
     }
 
 
-    // ===== 临时几何扫描诊断（仅主屏执行一次，每阶段静置4.5秒后采样，结束自动 ClearValue 还原） =====
-    static std::wstring DumpParentChain(const FrameworkElement& rep, double scale) {
-        std::wstring out;
-        try {
-            DependencyObject cur = rep;
-            for (int lvl = 0; lvl < 6 && cur; ++lvl) {
-                auto fe = cur.try_as<FrameworkElement>();
-                if (!fe) break;
-                double sx = 0.0, sw = 0.0;
-                bool okR = ScreenRectPx(fe, scale, sx, sw);
-                std::wstring nm;
-                try { nm = std::wstring(fe.Name().c_str()); } catch (...) {}
-                std::wstring mg;
-                try {
-                    Thickness m = fe.Margin();
-                    mg = std::to_wstring(m.Left) + L"," + std::to_wstring(m.Right);
-                } catch (...) {}
-                std::wstring pad;
-                try {
-                    auto ctrl = fe.try_as<winrt::Windows::UI::Xaml::Controls::Control>();
-                    if (ctrl) {
-                        Thickness p = ctrl.Padding();
-                        pad = std::to_wstring(p.Left) + L"," + std::to_wstring(p.Right);
-                    }
-                } catch (...) {}
-                std::wstring ha;
-                try { ha = std::to_wstring(static_cast<int>(fe.HorizontalAlignment())); } catch (...) {}
-                out += L" L" + std::to_wstring(lvl) + L":" + SafeClassName(fe) +
-                    L"(" + nm + L") scrX=" + std::to_wstring(okR ? static_cast<long>(std::llround(sx)) : -999) +
-                    L" scrW=" + std::to_wstring(okR ? static_cast<long>(std::llround(sw)) : -999) +
-                    L" actW=" + std::to_wstring(static_cast<long>(std::llround(fe.ActualWidth()))) +
-                    L" ha=" + ha + L" m=" + mg + (pad.empty() ? L"" : (L" pad=" + pad));
-                cur = Media::VisualTreeHelper::GetParent(fe);
-            }
-        } catch (...) {}
-        return out;
-    }
-
-    static void RunGeometrySweepOnce(const FrameworkElement& frame, FrameworkElement rep, HWND hTray, double scale) {
-        static bool s_init = false;
-        static bool s_done = false;
-        static int s_stage = 0;
-        static ULONGLONG s_changeTick = 0;
-        static bool s_dumpedChain = false;
-        // 阶段DIP值：0=原生ClearValue，1=1920(满屏), 2=1750, 3=1550, 4=1350, 5=1131, 6=1000, 7=850, 8=600
-        static const double s_stages[] = { -1.0, 1920.0, 1750.0, 1550.0, 1350.0, 1131.0, 1000.0, 850.0, 600.0 };
-        static const int s_count = 9;
-
-        if (s_done) return;
-
-        ULONGLONG now = GetTickCount64();
-        if (!s_init) {
-            s_init = true;
-            s_stage = 0;
-            try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
-            try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
-            try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
-            s_changeTick = now;
-            ProbeLog(L"SWEEP INIT: stage=0 ClearValue native, rcTray will follow");
-            return;
-        }
-
-        if (now - s_changeTick < 4500) return;
-
-        // 采样当前阶段（已静置 >= 4.5 秒）
-        RECT rcTray{};
-        GetWindowRect(hTray, &rcTray);
-        double curMaxW = 0.0;
-        try { curMaxW = rep.MaxWidth(); } catch (...) {}
-        double repSX = 0.0, repSW = 0.0;
-        ScreenRectPx(rep, scale, repSX, repSW);
-        double repActW = 0.0;
-        try { repActW = rep.ActualWidth(); } catch (...) {}
-        long minL = 0, maxR = 0;
-        std::vector<ItemRect> items = SnapshotRowItems(frame, scale, rcTray.left, rcTray.right, minL, maxR);
-
-        std::wstring line = L"SWEEP-SAMPLE stage=" + std::to_wstring(s_stage) +
-            L" setDip=" + std::to_wstring(s_stages[s_stage]) +
-            L" curMaxWDip=" + std::to_wstring(curMaxW) +
-            L" repScrX=" + std::to_wstring(static_cast<long>(std::llround(repSX))) +
-            L" repScrW=" + std::to_wstring(static_cast<long>(std::llround(repSW))) +
-            L" repActWDip=" + std::to_wstring(repActW) +
-            L" rowSpan=[" + std::to_wstring(minL) + L"," + std::to_wstring(maxR) + L"]" +
-            L" rowCenter=" + std::to_wstring((minL + maxR) / 2) +
-            L" items: " + FormatSnap(items);
-        ProbeLog(line);
-        if (!s_dumpedChain) {
-            s_dumpedChain = true;
-            ProbeLog(L"SWEEP-PARENTS:" + DumpParentChain(rep, scale));
-        }
-
-        s_stage++;
-        if (s_stage >= s_count) {
-            try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
-            try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
-            try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
-            s_done = true;
-            ProbeLog(L"SWEEP-ALL-DONE: restored native ClearValue on primary");
-            return;
-        }
-        // 应用下一阶段参数
-        if (s_stages[s_stage] < 0.0) {
-            try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
-        } else {
-            try { rep.MaxWidth(s_stages[s_stage]); } catch (...) {}
-        }
-        s_changeTick = now;
-        ProbeLog(L"SWEEP-APPLY stage=" + std::to_wstring(s_stage) + L" MaxWidthDip=" + std::to_wstring(s_stages[s_stage]));
-    }
-
     struct BarApplyParam {
         BarState* bar = nullptr;
         bool isTmBar = false;
         double targetRightPx = 0.0;   // 调用方算好的右红线：TM 屏为 tmLeft-12；无 TM 屏为 sysLeft-12
         double scale = 2.0;
+        double sysLeftPx = 0.0;
         bool ok = false;
         bool frameDead = false;
         long maxBtnRightPx = 0;
@@ -992,23 +885,71 @@ static bool g_cleanedBtnCapsOnce = false;
             double scale = ap->scale > 0.1 ? ap->scale : 2.0;
             double targetRightPx = ap->targetRightPx;
 
-            // 诊断版：主屏只跑一次几何扫描，副屏仅 Clean 一次后保持纯原生
-            if (ap->isTmBar) {
-                RunGeometrySweepOnce(frame, rep, bar->hTray, scale);
-            } else {
-                if (!bar->cleanedNativeOnce) {
-                    try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
-                    try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
-                    try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
-                    bar->cleanedNativeOnce = true;
-                    ProbeLog(L"SEC-CLEAN-ONLY: secondary cleared native props");
+            // 1. 首次绑定：彻底 ClearValue 洗净历史本地属性，回到纯原生
+            if (!bar->cleanedNativeOnce) {
+                try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
+                try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
+                try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
+                std::vector<FrameworkElement> allBtns;
+                try { CollectAppButtons(frame, allBtns, 0, false); } catch (...) {}
+                for (auto& b : bar->touchedBtns) allBtns.push_back(b);
+                for (auto& b : allBtns) {
+                    try { b.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
                 }
+                bar->touchedBtns.clear();
+                bar->nativeMaxW = (std::numeric_limits<double>::infinity)();
+                bar->cleanedNativeOnce = true;
+                bar->hasBaseline = true;
+                bar->lastAppliedMaxWDip = -1.0;
+                long nMinL = 0, nMaxR = 0;
+                std::vector<ItemRect> snapN = SnapshotRowItems(frame, scale, rcTray.left, rcTray.right, nMinL, nMaxR);
+                ProbeLog(L"FIXED-CLEAN isTm=" + std::to_wstring(ap->isTmBar ? 1 : 0) + L" natSpan=[" + std::to_wstring(nMinL) + L"," + std::to_wstring(nMaxR) + L"] items: " + FormatSnap(snapN));
             }
+
+            // 2. 固定对称 MaxWidth 公式：MaxW_px = 2*(targetRight - pCenter) + 2*R_use
+            //    使 TaskbarCollapsibleLayout 内部可用右边界（repScrR - R_true = pCenter + MaxW_px/2 - R_true）落在红线 targetRight 内侧一点点。
+            //    未占满（原生 natR 在红线内）时按钮保持原生居中全词不动；超预算时交给 Windows 原生紧凑一次性压缩与恢复。
+            double pCenter = (static_cast<double>(rcTray.left) + static_cast<double>(rcTray.right)) / 2.0;
+            double sysLeftPx = (ap->sysLeftPx > static_cast<double>(rcTray.left) + 50.0) ? ap->sysLeftPx : (static_cast<double>(rcTray.right) - 469.0 * scale);
+            double trayZoneW_px = DMax(0.0, static_cast<double>(rcTray.right) - sysLeftPx);
+            // R_true ≈ 托盘区宽 + 57.5*scale（主屏实测 759 + 115 = 874px），此处预留 36px 保守安全垫确保内部右边界绝不越过红线
+            double R_use_px = DMax(100.0 * scale, trayZoneW_px + 57.5 * scale - 36.0);
+            double W_rep_px = DMax(600.0, 2.0 * (targetRightPx - pCenter) + 2.0 * R_use_px);
+            double safeMaxWDip = W_rep_px / scale;
+
+            // 3. 幂等写入：稳态（值未变且未被外部重置）绝不调用 setter，保证开关窗/恢复动画完全原生一次性完成
+            bool needWrite = false;
+            double curMaxW = (std::numeric_limits<double>::infinity)();
+            try { curMaxW = rep.MaxWidth(); } catch (...) {}
+            if (bar->lastAppliedMaxWDip < 0.0) {
+                needWrite = true;
+            } else if (std::isinf(curMaxW) || std::abs(curMaxW - safeMaxWDip) > 0.25) {
+                // 外部（如切换背景透明/XAML刷新）重置了 MaxWidth，或 targetRight 变化导致目标值改变：一次性写回固定值
+                needWrite = true;
+            }
+            if (needWrite) {
+                try { rep.MaxWidth(safeMaxWDip); } catch (...) {}
+                bar->lastAppliedMaxWDip = safeMaxWDip;
+                ProbeLog(L"FIXED-APPLY isTm=" + std::to_wstring(ap->isTmBar ? 1 : 0) + L" targetRight=" + std::to_wstring(static_cast<long>(targetRightPx)) +
+                    L" sysLeft=" + std::to_wstring(static_cast<long>(sysLeftPx)) + L" safeMaxWDip=" + std::to_wstring(safeMaxWDip));
+            }
+
             long curMinL = 0, curMaxR = 0;
-            SnapshotRowItems(frame, scale, rcTray.left, rcTray.right, curMinL, curMaxR);
+            std::vector<ItemRect> snapCur = SnapshotRowItems(frame, scale, rcTray.left, rcTray.right, curMinL, curMaxR);
+            ULONGLONG nowT = GetTickCount64();
+            if (needWrite || (nowT - bar->lastLogTick > 4000)) {
+                bar->lastLogTick = nowT;
+                ProbeLog(L"STEADY isTm=" + std::to_wstring(ap->isTmBar ? 1 : 0) +
+                    L" maxWpx=" + std::to_wstring(static_cast<long>(std::llround(curMaxW * scale))) +
+                    L" rowSpan=[" + std::to_wstring(curMinL) + L"," + std::to_wstring(curMaxR) + L"]" +
+                    L" rowCenter=" + std::to_wstring((curMinL + curMaxR) / 2) +
+                    L" items: " + FormatSnap(snapCur));
+            }
+
             bar->applied = true;
             ap->ok = true;
             ap->maxBtnRightPx = curMaxR;
+            ap->trayLeftScreenPx = static_cast<long>(std::llround(targetRightPx));
             ap->ok = true;
             ap->maxBtnRightPx = curMaxR;
             ap->trayLeftScreenPx = static_cast<long>(std::llround(targetRightPx));
@@ -1239,6 +1180,7 @@ static bool g_cleanedBtnCapsOnce = false;
                 ap.isTmBar = isTmBar;
                 ap.targetRightPx = targetRightPx;
                 ap.scale = scale;
+                ap.sysLeftPx = (bar->cachedSysLeftPx > 0.0 ? bar->cachedSysLeftPx : (static_cast<double>(rcTray.right) - 469.0 * scale));
                 bool ran = RunOnUiThread(hTray, SlotApplyBarProc, &ap, 5000);
                 if (ran && ap.ok) {
                     anyApplied = true;
