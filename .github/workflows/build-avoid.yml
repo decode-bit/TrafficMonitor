@@ -203,6 +203,7 @@ jobs:
           5. 逼近红线才切单边预留、左边界放开到 x=0、关窗一次性恢复不蠕动：当按钮右边缘逼近保护红线时，才切入「单边 Margin 预留态」（只加 Margin.Right，左停靠时只加 Margin.Left，MaxWidth 始终放开）。此时容器左边界不再被焊死：重度拥挤触发原生紧凑后，开始按钮直接贴到屏幕最左 x=0、按钮铺满到保护红线内边界（比旧对称 MaxWidth 多出约 273px 横向可用空间，不再因左墙挡路提前截字），右侧绝不碰 TM。切回纯原生态设有 90 DIP 大迟滞回差并确认退出紧凑态，杜绝临界点振荡；所有动画由 Windows 原生一次性完成，无蠕动无弹跳。无 TM 的副屏在按钮未逼近时钟前同样保持零干预纯原生。
           6. 切「背景透明」不复发重叠、退出彻底还原：采用「输入变化即时投递 + LayoutUpdated 事件驱动（60ms 合并去抖）+ 1 秒低频兜底自检」三重触发，位置只按实时 TM 槽位与托盘几何计算，不依赖易漂移的旧基线，切换「背景透明」销毁重建任务栏后自动幂等恢复正确状态、绝不再次重叠。关闭「显示任务栏窗口」、退出程序或被强制结束（约 2 秒内），先在 UI 线程注销事件再对两块屏全部 ClearValue 还原为纯原生设置，模块不写任何临时诊断文件。
           7. 可选配置开关（已接入原生配置读写）：默认开启。win11_slot_reserve 现由程序原生 LoadConfig/SaveConfig 读写（支持 true/false 或 1/0），兼容便携模式（exe 同目录 config.ini）与 AppData 模式。如需恢复完全原版摆放，请先退出 TM，再在对应 config.ini 的 [config] 段设置 win11_slot_reserve = false 后重新启动。
+             【覆盖升级提示】若此前运行过本 Fork 并启用了槽位预留，TMTaskbarReserve.dll 会被 explorer.exe 常驻锁定（不支持运行中自卸载）：请先退出 TM 并在任务管理器中「重新启动」Windows 资源管理器（或将旧 DLL 改名移走后再拷入），再覆盖复制新版 TrafficMonitor.exe 与 TMTaskbarReserve.dll，以免文件占用导致 DLL 未真正更新。
           8. 修复 Direct2D 下自定义字体失效（静默回退微软雅黑）：修复原版切换到 Direct2D 渲染后，名称带字重后缀的自定义字体（如 `OPPO Sans 4.0 Medium`、`OPPO Sans 4.0 SemiBold` 及其他可变字体 Medium/Light 等实例）因被直接当作 DirectWrite 家族名而找不到、静默回退成默认微软雅黑的问题。现在先校验是否为有效家族名，不是则通过系统官方 GDI 互操作接口（`IDWriteGdiInterop::CreateFontFromLOGFONT`）解析出真实家族名与字重再创建字体格式，使 Direct2D 的字形与粗细同 GDI 一致；普通字体行为不变，切「背景透明」或 GDI/D2D 重建窗口后同样有效，且不新增任何依赖。
 
           9. 底层架构与安全加固（本次重构）：

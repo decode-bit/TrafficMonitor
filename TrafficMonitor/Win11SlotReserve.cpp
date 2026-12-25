@@ -83,13 +83,13 @@ bool CWin11SlotReserve::EnsureSharedMem()
     std::wstring name = L"Local\\TMReserveShared_v5_S" + std::to_wstring(sid);
 
     // Medium IL 兼容安全描述符（修复 Standard 版在 UAC 管理员权限下运行时的权限问题）：
-    //   DACL：允许 SYSTEM、Administrators 与 Everyone 完全访问，任何运行级别的 explorer 均可打开并映射；
+    //   DACL：允许 SYSTEM、Administrators 与已认证用户（AU，Authenticated Users）完全访问（替代 Everyone/WD 收紧最小权限；普通与 UAC 提权会话下的用户及 explorer 均属 AU，均可正常访问）；
     //   Mandatory Label：显式设为 Medium（S-1-16-8192），使 High IL 创建的内核对象不被 MIC 阻止 Medium IL 进程写入。
     PSECURITY_DESCRIPTOR pSd = nullptr;
     SECURITY_ATTRIBUTES sa{};
     LPSECURITY_ATTRIBUTES pSa = nullptr;
     if (::ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;WD)S:(ML;;;;;S-1-16-8192)",
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;AU)S:(ML;;;;;S-1-16-8192)",
             SDDL_REVISION_1, &pSd, nullptr) && pSd)
     {
         sa.nLength = sizeof(sa);
