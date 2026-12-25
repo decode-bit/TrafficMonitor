@@ -362,6 +362,9 @@ static bool g_cleanedBtnCapsOnce = false;
         double nativeMaxW = -1.0;         // ClearValue 后的原生 MaxWidth（DIP，inf 表示无限）
         bool cleanedNativeOnce = false;   // 本次绑定是否已执行彻底 ClearValue 洗净
         ULONGLONG lastLogTick = 0;        // 探针日志限流时间戳
+        double cachedReserveRpx = 0.0;    // 实测推算的 TaskbarCollapsibleLayout 右侧系统区预留宽 R（像素）
+        double cachedSysFrameX = 0.0;     // 实测 SystemTray.SystemTrayFrame 屏幕左边缘
+        double cachedSysFrameW = 0.0;     // 实测 SystemTray.SystemTrayFrame 屏幕宽度
     };
     static std::vector<BarState*> g_bars;
 
@@ -752,6 +755,23 @@ static bool g_cleanedBtnCapsOnce = false;
         return res;
     }
 
+    static bool FindSysTrayFrameRect(const FrameworkElement& root, double scale, double& outX, double& outW, int depth) {
+        if (!root || depth > 10) return false;
+        std::wstring cn = SafeClassName(root);
+        if (cn == L"SystemTray.SystemTrayFrame" || cn.find(L"SystemTrayFrame") != std::wstring::npos) {
+            if (ScreenRectPx(root, scale, outX, outW) && outW > 40.0 && outW < 2000.0) return true;
+        }
+        int n = 0;
+        try { n = Media::VisualTreeHelper::GetChildrenCount(root); } catch (...) { return false; }
+        for (int i = 0; i < n && i < 40; ++i) {
+            try {
+                auto ch = Media::VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
+                if (ch && FindSysTrayFrameRect(ch, scale, outX, outW, depth + 1)) return true;
+            } catch (...) {}
+        }
+        return false;
+    }
+
     static std::wstring FormatSnap(const std::vector<ItemRect>& v) {
         std::wstring s;
         for (size_t i = 0; i < v.size(); ++i) {
@@ -893,17 +913,33 @@ static bool g_cleanedBtnCapsOnce = false;
                 didClean = true;
             }
 
-            // 2. 计算固定对称 MaxWidth 上限：右红线 targetRightPx 关于原生居中中心 pCenter 对称
-            double pl = static_cast<double>(rcTray.left);
-            double pw = static_cast<double>(rcTray.right - rcTray.left);
-            double tPl = 0.0, tPw = 0.0;
-            if (ParentScreenRectPx(rep, scale, tPl, tPw) && tPw >= pw * 0.5) {
-                pl = tPl;
-                pw = tPw;
+            // 2. 计算固定对称 MaxWidth 上限：必须给 MaxWidth 加回 TaskbarCollapsibleLayout 内部扣除的右侧系统区预留宽 R
+            //    使「MaxWidth - R」恰好等于以屏幕中心对称的安全总宽 B = 2*(targetRightPx - pCenter)
+            double pCenter = (static_cast<double>(rcTray.left) + static_cast<double>(rcTray.right)) / 2.0;
+            double B_px = DMax(300.0, 2.0 * (targetRightPx - pCenter));
+
+            // 测量该屏 SystemTray.SystemTrayFrame 屏幕位置（缓存，跟随托盘更新）
+            if (bar->cachedSysFrameX <= 0.0 || (GetTickCount64() - bar->sysLeftTick > 4000)) {
+                double fx = 0.0, fw = 0.0;
+                if (FindSysTrayFrameRect(frame, scale, fx, fw, 0)) {
+                    bar->cachedSysFrameX = fx;
+                    bar->cachedSysFrameW = fw;
+                }
             }
-            double pCenter = (pl + pw) / 2.0;
-            double halfPx = DMax(200.0, targetRightPx - pCenter);
-            double safeMaxWDip = (2.0 * halfPx) / scale;
+            double R_px = 0.0;
+            if (bar->cachedSysFrameX > rcTray.left + 100.0 && bar->cachedSysFrameX < rcTray.right - 50.0) {
+                // 托盘面板左边缘到任务栏右边缘的距离
+                R_px = static_cast<double>(rcTray.right) - bar->cachedSysFrameX;
+            }
+            // 结合紧凑态公式（容器右边缘 - 按钮右边缘 = R_real）做下界保护：主屏实测约 874px，托盘面板约 758px 起
+            double minR = (bar->cachedSysFrameW > 0.0) ? (bar->cachedSysFrameW + 80.0) : ((rcTray.right - rcTray.left) * 0.22);
+            R_px = DMax(R_px, minR);
+            R_px = DMin(R_px, (rcTray.right - rcTray.left) * 0.4);
+            bar->cachedReserveRpx = R_px;
+
+            // 让预算 B_used = MaxWpx - R_real 略小于 B_px（保守减 40px 余量），保证绝不先伸过红线再紧凑
+            double maxWpx = DMax(600.0, B_px + R_px - 40.0);
+            double safeMaxWDip = maxWpx / scale;
 
             // 3. 只写 rep.MaxWidth（幂等，稳态值不变绝不调用 setter）；Margin / HA / 单个按钮 MaxWidth 绝不触碰！
             bool nativeIsInf = std::isinf(bar->nativeMaxW);
@@ -951,7 +987,7 @@ static bool g_cleanedBtnCapsOnce = false;
                     L" isTm=" + (ap->isTmBar ? L"1" : L"0") +
                     L" targetRight=" + std::to_wstring(static_cast<long>(targetRightPx)) +
                     L" pCenter=" + std::to_wstring(static_cast<long>(pCenter)) +
-                    L" maxWpx=" + std::to_wstring(static_cast<long>(std::llround(safeMaxWDip * scale))) +
+                    L" maxWpx=" + std::to_wstring(static_cast<long>(std::llround(safeMaxWDip * scale))) + L" Rpx=" + std::to_wstring(static_cast<long>(R_px)) + L" sysFrameX=" + std::to_wstring(static_cast<long>(bar->cachedSysFrameX)) + L" sysFrameW=" + std::to_wstring(static_cast<long>(bar->cachedSysFrameW)) +
                     L" rowSpan=[" + std::to_wstring(curMinL) + L"," + std::to_wstring(curMaxR) + L"]" +
                     L" rowCenter=" + std::to_wstring((curMinL + curMaxR) / 2) +
                     (didClean ? (L" DIFF(dX,dW):" + diffStr) : L"") +
