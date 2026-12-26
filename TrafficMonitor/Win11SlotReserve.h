@@ -25,6 +25,9 @@ public:
     // 若随后重建会立即重新 Sync（预留全程生效零弹跳），若确实不再使用则由模块心跳超时自动干净还原。
     void Detach();
 
+    // 读取模块通过 UIA 上报的目标任务栏「开始」按钮当前真实屏幕左边缘（用于左侧「靠近图标」模式精确对齐 Translation 后的位置）
+    int GetStartLeftScreen() const;
+
 private:
     bool EnsureSharedMem();
     bool CheckDllAliveAndMaybeInject(DWORD trayPid);

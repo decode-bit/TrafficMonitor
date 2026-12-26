@@ -30,11 +30,12 @@ namespace {
         volatile LONG slotSide;        //TM 停靠侧向：0 = 任务栏右侧（默认），1 = 任务栏左侧（左对齐分支）
         volatile LONG rootRefreshReq;  //DLL 写入：请求主程序重新触发 IXDE 刷新视觉树根缓存
         volatile LONG rootRefreshAck;  //DLL 写入：已完成刷新并确认的请求序号
+        volatile LONG startLeftScreen; //DLL 写入：目标任务栏「开始」按钮当前真实屏幕左边缘 X（像素）
     };
 #pragma pack(pop)
 
     const LONG TM_SHARED_MAGIC_LOCAL = 0x54524D53;
-    const LONG TM_SHARED_VERSION_LOCAL = 6;
+    const LONG TM_SHARED_VERSION_LOCAL = 7;
 
     // 与 TMTaskbarReserve.dll 中 DllGetClassObject 导出的 TAP COM 类 CLSID 严格一致
     const CLSID CLSID_TMReserveTapLocal =
@@ -82,7 +83,7 @@ bool CWin11SlotReserve::EnsureSharedMem()
 
     DWORD sid = 0;
     ::ProcessIdToSessionId(::GetCurrentProcessId(), &sid);
-    std::wstring name = L"Local\\TMReserveShared_v6_S" + std::to_wstring(sid);
+    std::wstring name = L"Local\\TMReserveShared_v7_S" + std::to_wstring(sid);
 
     // Medium IL 兼容安全描述符（修复 Standard 版在 UAC 管理员权限下运行时的权限问题）：
     //   DACL：允许 SYSTEM、Administrators 与已认证用户（AU，Authenticated Users）完全访问（替代 Everyone/WD 收紧最小权限；普通与 UAC 提权会话下的用户及 explorer 均属 AU，均可正常访问）；
@@ -302,6 +303,14 @@ void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bo
 void CWin11SlotReserve::Detach()
 {
     m_wasEnabled = false;
+}
+
+int CWin11SlotReserve::GetStartLeftScreen() const
+{
+    if (!m_pView || !m_wasEnabled)
+        return 0;
+    auto* sh = reinterpret_cast<TMReserveSharedLocal*>(m_pView);
+    return static_cast<int>(InterlockedCompareExchange(&sh->startLeftScreen, 0, 0));
 }
 
 void CWin11SlotReserve::Release()
