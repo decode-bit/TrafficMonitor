@@ -28,11 +28,13 @@ namespace {
         volatile LONG taskbarHwndLo;   //目标任务栏窗口句柄低 32 位（主屏 Shell_TrayWnd 或副屏 Shell_SecondaryTrayWnd）
         volatile LONG taskbarHwndHi;   //目标任务栏窗口句柄高 32 位
         volatile LONG slotSide;        //TM 停靠侧向：0 = 任务栏右侧（默认），1 = 任务栏左侧（左对齐分支）
+        volatile LONG rootRefreshReq;  //DLL 写入：请求主程序重新触发 IXDE 刷新视觉树根缓存
+        volatile LONG rootRefreshAck;  //DLL 写入：已完成刷新并确认的请求序号
     };
 #pragma pack(pop)
 
     const LONG TM_SHARED_MAGIC_LOCAL = 0x54524D53;
-    const LONG TM_SHARED_VERSION_LOCAL = 5;
+    const LONG TM_SHARED_VERSION_LOCAL = 6;
 
     // 与 TMTaskbarReserve.dll 中 DllGetClassObject 导出的 TAP COM 类 CLSID 严格一致
     const CLSID CLSID_TMReserveTapLocal =
@@ -80,7 +82,7 @@ bool CWin11SlotReserve::EnsureSharedMem()
 
     DWORD sid = 0;
     ::ProcessIdToSessionId(::GetCurrentProcessId(), &sid);
-    std::wstring name = L"Local\\TMReserveShared_v5_S" + std::to_wstring(sid);
+    std::wstring name = L"Local\\TMReserveShared_v6_S" + std::to_wstring(sid);
 
     // Medium IL 兼容安全描述符（修复 Standard 版在 UAC 管理员权限下运行时的权限问题）：
     //   DACL：允许 SYSTEM、Administrators 与已认证用户（AU，Authenticated Users）完全访问（替代 Everyone/WD 收紧最小权限；普通与 UAC 提权会话下的用户及 explorer 均属 AU，均可正常访问）；
@@ -139,7 +141,10 @@ bool CWin11SlotReserve::CheckDllAliveAndMaybeInject(DWORD trayPid)
 
     LONG expPid = InterlockedCompareExchange(&sh->explorerPid, 0, 0);
     bool alive = (expPid == static_cast<LONG>(trayPid)) && (m_lastDllHbTick != 0) && (::GetTickCount64() - m_lastDllHbTick < 2500);
-    if (alive)
+    LONG req = InterlockedCompareExchange(&sh->rootRefreshReq, 0, 0);
+    LONG ack = InterlockedCompareExchange(&sh->rootRefreshAck, 0, 0);
+    bool needRootRefresh = alive && (req > 0) && (req != ack) && (req != m_lastHandledRefreshReq);
+    if (alive && !needRootRefresh)
         return true;
 
     wchar_t exePath[MAX_PATH] = {};
@@ -165,12 +170,15 @@ bool CWin11SlotReserve::CheckDllAliveAndMaybeInject(DWORD trayPid)
     }
 
     ULONGLONG now = ::GetTickCount64();
-    if (now - m_lastInjectTick >= 8000)
+    ULONGLONG cooldownMs = needRootRefresh ? 5000 : 8000;
+    if (now - m_lastInjectTick >= cooldownMs)
     {
         long expected = 0;
         if (!g_injectingFlag.compare_exchange_strong(expected, 1))
             return false;
         m_lastInjectTick = now;
+        if (needRootRefresh)
+            m_lastHandledRefreshReq = req;
 
         struct Param { std::wstring path; DWORD pid; };
         auto* p = new Param{ dllPath, targetPid };

@@ -44,7 +44,10 @@
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Automation.h>
+#include <winrt/Windows.UI.Xaml.Automation.Peers.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -65,20 +68,26 @@ namespace {
         {0xb4e29a10, 0x6f3c, 0x4a5d, {0x9e, 0x12, 0x3c, 0x7a, 0x8b, 0x9d, 0x0e, 0x5f}};
 
     const LONG TM_SHARED_MAGIC = 0x54524D53;
-    const LONG TM_SHARED_VERSION = 5;
+    const LONG TM_SHARED_VERSION = 6;
 
     // ---------------- 统一 DPI 缩放常数（全部以 DIP 为基准，像素值 = DIP * scale，scale = DPI / 96.0） ----------------
     constexpr double kGapDip = 6.0;               // 保护红线与 TM / 托盘的安全间距（DIP）：200% 缩放 = 12px
     constexpr double kSysTrayFallbackDip = 469.0;          // 主屏系统托盘区兜底宽（DIP）
     constexpr double kSecondaryTrayFallbackDip = 120.0;    // 副屏任务栏托盘/时钟兜底宽（DIP）：副屏托盘一般明显窄于主屏，避免兜底过大误压按钮
-    constexpr double kNonCompactMinLeftDip = 60.0;         // 退出紧凑确认下限（DIP）：紧凑左贴时应用按钮距容器左边缘约 33~45 DIP，取 60 DIP 既可靠区分紧凑态，又兼容窄屏/多固定图标/左对齐
+    constexpr double kNonCompactMinLeftDip = 20.0;         // 包含「开始」按钮时的退出紧凑确认下限（DIP）：紧凑态下开始按钮贴近容器左缘 ~0 DIP
+    constexpr double kNonCompactMinLeftFallbackDip = 60.0; // 未匹配到「开始」按钮时的退出紧凑兜底阈值（DIP）
+    constexpr double kStartBtnFallbackDip = 48.0;          // 未匹配到「开始」按钮时的左缘宽度兜底扣除（DIP）
+    constexpr double kNativeExitBufferDip = 45.0;          // 右保护退出纯原生态时，对原生居中右缘的额外安全缓冲（DIP）
     constexpr double kSysExtraDip = 57.5;         // 原生排布器内部右侧系统预留附加量（DIP）：trayZone + 该值 = 紧凑模式内部右边界扣除量 R_true
     constexpr double kMinSysZoneDip = 100.0;      // R_true 下限（DIP）
     constexpr double kEnterSlackDip = 3.0;        // 切入单边预留态触发余量（DIP）：右边缘距保护红线仅余约 6px（200% 缩放）时切入
     constexpr double kExitHystDip = 90.0;         // 切回纯原生居中态迟滞带宽（DIP）：需退至保护红线内 180px（200% 缩放）以外才还原，彻底防振荡
-    constexpr ULONGLONG kEventThrottleMs = 60;    // LayoutUpdated 事件投递最小间隔（毫秒）：动画过程平滑跟随且合并高频通知
-    constexpr ULONGLONG kSteadyCheckMs = 1000;    // 稳态低频自检周期（毫秒），输入参数变化时无需等待该周期立即投递
-    constexpr DWORD kWorkerLoopSleepMs = 150;     // 工作线程轻量唤醒周期（仅读共享内存整数与句柄状态，不碰 UI 线程）
+    constexpr ULONGLONG kEventThrottleMs = 40;    // LayoutUpdated 唤醒 worker 的最小间隔（毫秒）：高频布局变化合并去抖
+    constexpr ULONGLONG kLayoutSettleMs = 180;    // LayoutUpdated 触发后的一次性动画落稳复扫延时（毫秒）
+    constexpr DWORD kWorkerIdleWaitMs = 250;      // 工作线程空闲唤醒周期（毫秒，仅查共享内存心跳与开关，不扫 UIA）
+    constexpr ULONGLONG kSteadyCheckMs = 2000;    // 稳态低频 UI 线程幂等自检周期（毫秒）
+    constexpr ULONGLONG kIdleUiaFallbackMs = 5000;// 事件钩子正常时，空闲防御性 UIA 兜底周期（毫秒）
+    constexpr ULONGLONG kSysTrayRefreshMs = 5000; // 空闲时刷新系统托盘左边界的周期（毫秒）
 
 #pragma pack(push, 4)
     struct TMReserveShared {
@@ -99,13 +108,23 @@ namespace {
         volatile LONG taskbarHwndLo;     // 主程序写入：目标任务栏窗口句柄低 32 位
         volatile LONG taskbarHwndHi;     // 主程序写入：目标任务栏窗口句柄高 32 位
         volatile LONG slotSide;          // 主程序写入：0 = TM 在右侧（默认），1 = TM 在左侧（左对齐分支）
-
+        volatile LONG rootRefreshReq;    // DLL 写入：请求主程序重新触发 IXDE 刷新视觉树根缓存
+        volatile LONG rootRefreshAck;    // DLL 写入：已完成刷新并确认的请求序号
     };
 #pragma pack(pop)
 
     static HMODULE g_hModule = nullptr;
+    static std::mutex g_diagMtx;
     static com_ptr<IXamlDiagnostics> g_diag = nullptr;
+    static std::mutex g_resolveMtx;
+    static std::atomic<uint64_t> g_rootsGeneration{0};
+    static std::atomic<HANDLE> g_hWakeWorker{nullptr};
     static std::atomic<int> g_restoreOutstanding{0};
+
+    static void WakeWorker() {
+        HANDLE h = g_hWakeWorker.load();
+        if (h) SetEvent(h);
+    }
 
     // RAII 内核句柄封装，配合 shared_ptr 跨线程安全共享生命周期（杜绝提前 CloseHandle 与句柄值复用）
     struct HandleHolder {
@@ -130,7 +149,7 @@ namespace {
             if (p) return true;
             DWORD sid = 0;
             ProcessIdToSessionId(GetCurrentProcessId(), &sid);
-            std::wstring name = L"Local\\TMReserveShared_v5_S" + std::to_wstring(sid);
+            std::wstring name = L"Local\\TMReserveShared_v6_S" + std::to_wstring(sid);
             // 仅需读写权限，配合外部 SECURITY_ATTRIBUTES（DACL 含 Everyone + Medium IL 标签），兼容 Medium/High IL
             hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name.c_str());
             if (!hMap) return false;
@@ -492,35 +511,34 @@ namespace {
         std::atomic<ULONGLONG> restorePostTick{0};          // RestoreTask 投递时间戳（10 秒超时自愈重试）
         std::atomic<bool> frameResetInFlight{false};        // frameDead 后等待 UI 线程注销旧事件期间禁止重定位
 
-        // 应用按钮左右边界缓存：由 worker 后台线程查 UIA 后原子写入，UI 线程仅原子读取（UI 线程零 UIA 调用）
+        // 应用按钮（含开始/搜索/任务视图）左右边界缓存：由 worker 后台线程查 UIA 后原子写入，UI 线程仅原子读取（UI 线程零 UIA 调用）
         std::atomic<double> evMinAppLeftPx{0.0};
         std::atomic<double> evMaxAppRightPx{0.0};
+        std::atomic<bool> evHasStartBtn{false};
         std::atomic<bool> evBoundsValid{false};
 
         // 仅由 UI 线程任务内读写（worker 绝不读写该字段）
         double lastAppliedMaxWDip = -1.0;           // 兼容保留字段
         bool useMarginReserve = false;              // 双态状态：false=纯原生居中态(ClearValue)，true=单边 Margin 预留态
+        int lastAppliedMode = -1;                   // 上次施加的保护模式（0=右保护，1=左保护），切换时强制 ClearValue 防残留
         Thickness origMargin{0, 0, 0, 0};           // 首次 ClearValue 后的原生 Margin
         double lastAppliedMarginRightDip = -1.0;    // 单边预留态幂等缓存（-1 表示当前为纯原生 ClearValue）
         double lastAppliedMarginLeftDip = -1.0;
-        std::shared_ptr<FrameworkElement> evFrame;  // 仅 UI 线程读写的事件回调保活引用（worker 不碰）
         std::shared_ptr<FrameworkElement> evRep;    // 仅 UI 线程读写的事件回调保活引用（worker 不碰）
         winrt::event_token layoutUpdatedToken{};    // LayoutUpdated 订阅句柄（UI 线程注册/注销）
         std::atomic<bool> eventHookActive{false};   // 事件订阅是否有效（跨线程只读检查）
-        std::atomic<ULONGLONG> lastEventPostTick{0};// 事件投递限流时间戳（原子跨线程安全）
+        std::atomic<bool> layoutDirty{false};       // LayoutUpdated 置位，由 worker 唤醒消费并先查 UIA 再投递 ApplyTask
+        std::atomic<ULONGLONG> lastLayoutWakeTick{0}; // LayoutUpdated 唤醒 worker 的去抖时间戳
         std::atomic<ULONG_PTR> hMsgWndAtomic{0};    // 消息窗口句柄的原子镜像（供非 worker 线程安全读取）
-
-        // 供 LayoutUpdated 回调（非 worker 线程）安全读取的最新目标参数（由 worker 原子写入）
-        std::atomic<double> evTargetPx{0.0};
-        std::atomic<double> evSysLeftPx{0.0};
-        std::atomic<double> evScale{1.0};
-        std::atomic<int> evMode{0};
 
         // 仅 worker 线程读写的调度缓存
         double cachedSysLeftPx = 0.0;
         ULONGLONG sysLeftTick = 0;
         ULONGLONG lastLocateTryTick = 0;
+        int locateFailCount = 0;
         ULONGLONG lastPostApplyTick = 0;
+        ULONGLONG lastBoundsQueryTick = 0;
+        ULONGLONG settleDueTick = 0;
         ULONGLONG lastMsgWndTryTick = 0;
         bool lastPostedValid = false;
         double lastPostedTargetPx = 0.0;
@@ -536,14 +554,24 @@ namespace {
 
     static std::vector<std::shared_ptr<BarState>> g_bars;   // 仅 worker 线程访问
 
+    struct CandInfo {
+        bool hasScreenRect = false;
+        double rectX = 0.0;
+        double rectY = 0.0;
+        double rectW = 0.0;
+        double rectH = 0.0;
+        double xamlScale = 0.0;
+        bool hasPrimaryMarker = false;
+        std::vector<std::wstring> btnAutoIds;
+    };
+
     // 定位绑定上下文（堆分配，shared_ptr 管理，引导任务按值捕获 shared_ptr）
     struct LocateCtx {
-        com_ptr<IXamlDiagnostics> diag;
-        std::shared_ptr<TreeSnapshot> snap;
         double scale = 1.0;
         double trayWinWidthPx = 0.0;
-        std::wstring probePrefix;
+        std::vector<void*> excludedFrames;
         std::vector<std::shared_ptr<FrameworkElement>> cands;
+        std::vector<CandInfo> candInfos;
         int matchedIndex = -1;
         bool bound = false;
         std::shared_ptr<FrameworkElement> outFrame;
@@ -558,6 +586,7 @@ namespace {
 
     static void ResolveAndCacheVisualRoots(const com_ptr<IXamlDiagnostics>& diag) {
         if (!diag) return;
+        std::lock_guard<std::mutex> resolveLk(g_resolveMtx);
         try {
             std::vector<std::shared_ptr<FrameworkElement>> newRoots;
             auto snapTmp = std::make_shared<TreeSnapshot>();
@@ -625,8 +654,12 @@ namespace {
                     for (void* k : seen) { if (k == key) { dup = true; break; } }
                     if (!dup) { seen.push_back(key); dedup.push_back(f); }
                 }
-                std::lock_guard<std::mutex> lk(g_cachedRootsMtx);
-                g_cachedRoots = dedup;
+                {
+                    std::lock_guard<std::mutex> lk(g_cachedRootsMtx);
+                    g_cachedRoots = dedup;
+                }
+                g_rootsGeneration.fetch_add(1);
+                WakeWorker();
             }
         } catch (...) {}
     }
@@ -645,6 +678,50 @@ namespace {
         } catch (...) {}
     }
 
+    static bool HasPrimaryTrayMarker(const FrameworkElement& root, int depth, int& visited) {
+        if (!root || depth > 10 || visited >= 250) return false;
+        ++visited;
+        std::wstring cn = SafeClassName(root);
+        if (cn == L"SystemTray.NormalButton" || cn == L"SystemTray.ShowDesktopButton" ||
+            cn == L"SystemTray.AccentButton" || cn == L"SystemTray.OmniButtonRight" ||
+            cn == L"SystemTray.ChevronIconView") {
+            return true;
+        }
+        int n = 0;
+        try { n = Media::VisualTreeHelper::GetChildrenCount(root); } catch (...) { return false; }
+        for (int i = 0; i < n && i < 60 && visited < 250; ++i) {
+            try {
+                auto ch = Media::VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
+                if (ch && HasPrimaryTrayMarker(ch, depth + 1, visited)) return true;
+            } catch (...) {}
+        }
+        return false;
+    }
+
+    static void CollectButtonAutoIds(const FrameworkElement& root, std::vector<std::wstring>& out, int depth) {
+        if (!root || depth > 9 || out.size() >= 16) return;
+        std::wstring cn = SafeClassName(root);
+        if (cn == L"Taskbar.TaskListButton") {
+            try {
+                if (root.Visibility() == Visibility::Visible && root.ActualWidth() > 10.0) {
+                    std::wstring aid = Automation::AutomationProperties::GetAutomationId(root).c_str();
+                    if (!aid.empty() && out.size() < 16) out.push_back(std::move(aid));
+                }
+            } catch (...) {}
+            return;
+        }
+        if (cn == L"Taskbar.TaskListButtonPanel") return;
+
+        int n = 0;
+        try { n = Media::VisualTreeHelper::GetChildrenCount(root); } catch (...) { return; }
+        for (int i = 0; i < n && i < 50 && out.size() < 16; ++i) {
+            try {
+                auto ch = Media::VisualTreeHelper::GetChild(root, i).try_as<FrameworkElement>();
+                if (ch) CollectButtonAutoIds(ch, out, depth + 1);
+            } catch (...) {}
+        }
+    }
+
     static void CollectCandidatesImpl(const std::shared_ptr<LocateCtx>& lp) {
         if (!lp) return;
         try {
@@ -657,6 +734,7 @@ namespace {
             auto pushIfFrame = [&](const FrameworkElement& ch) {
                 try {
                     if (!ch || SafeClassName(ch) != L"Taskbar.TaskbarFrame") return;
+                    if (!ch.IsLoaded()) return;
                     if (!MatchMainFrame(ch, lp->trayWinWidthPx, lp->scale)) return;
                     rawList.push_back(ch);
                 } catch (...) {}
@@ -671,14 +749,104 @@ namespace {
             for (auto& ch : rawList) {
                 try {
                     void* key = winrt::get_abi(ch);
-                    bool dup = false;
-                    for (void* k : seen) { if (k == key) { dup = true; break; } }
-                    if (dup) continue;
+                    if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+                    if (std::find(lp->excludedFrames.begin(), lp->excludedFrames.end(), key) != lp->excludedFrames.end()) continue;
                     seen.push_back(key);
+
+                    CandInfo info;
+                    try {
+                        auto xr = ch.XamlRoot();
+                        if (xr) info.xamlScale = xr.RasterizationScale();
+                    } catch (...) {}
+                    try {
+                        auto peer = Automation::Peers::FrameworkElementAutomationPeer::FromElement(ch);
+                        if (!peer) peer = Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(ch);
+                        if (peer) {
+                            auto r = peer.GetBoundingRectangle();
+                            if (r.Width > 10.0f && r.Height > 10.0f) {
+                                info.hasScreenRect = true;
+                                info.rectX = r.X;
+                                info.rectY = r.Y;
+                                info.rectW = r.Width;
+                                info.rectH = r.Height;
+                            }
+                        }
+                    } catch (...) {}
+                    try {
+                        FrameworkElement islandRoot = ch;
+                        for (int up = 0; up < 8; ++up) {
+                            auto parentObj = Media::VisualTreeHelper::GetParent(islandRoot);
+                            if (!parentObj) break;
+                            auto parentFe = parentObj.try_as<FrameworkElement>();
+                            if (!parentFe) break;
+                            islandRoot = parentFe;
+                        }
+                        int visited = 0;
+                        info.hasPrimaryMarker = HasPrimaryTrayMarker(islandRoot, 0, visited);
+                    } catch (...) {}
+                    try {
+                        CollectButtonAutoIds(ch, info.btnAutoIds, 0);
+                    } catch (...) {}
+
                     lp->cands.push_back(std::make_shared<FrameworkElement>(ch));
+                    lp->candInfos.push_back(std::move(info));
                 } catch (...) {}
             }
         } catch (...) {}
+    }
+
+    static bool isPrimaryTrayWindow(HWND hTray);
+
+    // 仅 worker 线程调用：复用单线程进程内 UIA 实例
+    static IUIAutomation* GetWorkerUia() {
+        static IUIAutomation* s_pUia = nullptr;
+        if (!s_pUia) {
+            IUIAutomation* rawUia = nullptr;
+            HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&rawUia));
+            if (FAILED(hr) || !rawUia) return nullptr;
+            s_pUia = rawUia;
+        }
+        return s_pUia;
+    }
+
+    // 仅 worker 线程调用（作为 GetBoundingRectangle 全部失败时的兜底）
+    static void QueryTaskListButtonAutoIds(HWND hTray, std::vector<std::wstring>& outIds) {
+        outIds.clear();
+        if (!hTray || !IsWindow(hTray)) return;
+        IUIAutomation* pUia = GetWorkerUia();
+        if (!pUia) return;
+
+        IUIAutomationElement* pTrayEl = nullptr;
+        IUIAutomationCondition* pCond = nullptr;
+        IUIAutomationElementArray* pArr = nullptr;
+        VARIANT v;
+        VariantInit(&v);
+        try {
+            if (SUCCEEDED(pUia->ElementFromHandle(hTray, &pTrayEl)) && pTrayEl) {
+                v.vt = VT_BSTR;
+                v.bstrVal = SysAllocString(L"Taskbar.TaskListButtonAutomationPeer");
+                if (SUCCEEDED(pUia->CreatePropertyCondition(UIA_ClassNamePropertyId, v, &pCond)) && pCond &&
+                    SUCCEEDED(pTrayEl->FindAll(TreeScope_Descendants, pCond, &pArr)) && pArr) {
+                    int len = 0;
+                    pArr->get_Length(&len);
+                    for (int i = 0; i < len && i < 64; ++i) {
+                        IUIAutomationElement* pEl = nullptr;
+                        if (SUCCEEDED(pArr->GetElement(i, &pEl)) && pEl) {
+                            BSTR bstrId = nullptr;
+                            if (SUCCEEDED(pEl->get_CurrentAutomationId(&bstrId)) && bstrId && bstrId[0] != L'\0') {
+                                outIds.emplace_back(bstrId);
+                            }
+                            if (bstrId) SysFreeString(bstrId);
+                            pEl->Release();
+                        }
+                    }
+                }
+            }
+        } catch (...) {}
+        if (pArr) pArr->Release();
+        if (pCond) pCond->Release();
+        if (pTrayEl) pTrayEl->Release();
+        VariantClear(&v);
     }
 
     static void BindChosenImpl(const std::shared_ptr<LocateCtx>& lp) {
@@ -700,59 +868,208 @@ namespace {
     }
 
     static bool LocateMainFrameForTray(HWND hTray, const std::shared_ptr<BarState>& bar) {
-        if (!bar || !hTray || !g_diag) {
+        if (!bar || !hTray) {
             return false;
         }
+        bool rootsEmpty = false;
+        {
+            std::lock_guard<std::mutex> lk(g_cachedRootsMtx);
+            rootsEmpty = g_cachedRoots.empty();
+        }
+        if (rootsEmpty) return false;
+
         RECT rcTray{};
         if (!GetWindowRect(hTray, &rcTray)) return false;
+        double trayW = static_cast<double>(rcTray.right - rcTray.left);
         double scale = GetScaleForHwnd(hTray);
 
         auto ctx = std::make_shared<LocateCtx>();
-        ctx->diag = g_diag;
-        ctx->snap = std::make_shared<TreeSnapshot>();
         ctx->scale = scale;
-        ctx->trayWinWidthPx = static_cast<double>(rcTray.right - rcTray.left);
+        ctx->trayWinWidthPx = trayW;
+        for (auto& b : g_bars) {
+            if (b && b->hTray != hTray && b->frame && *(b->frame) && IsWindow(b->hTray)) {
+                try { ctx->excludedFrames.push_back(winrt::get_abi(*(b->frame))); } catch (...) {}
+            }
+        }
 
         bool colOk = RunBootSync(hTray, [ctx]() { CollectCandidatesImpl(ctx); }, 6000);
-        if (!colOk || ctx->cands.empty()) {
+        if (!colOk || ctx->cands.empty() || ctx->candInfos.size() != ctx->cands.size()) {
             return false;
         }
 
-        // Prefer pure XAML geometry matching (no Name mutation, no UIA re-entry):
-        // each candidate's transformed origin in screen coordinates should fall near this tray's rect.
-        struct CandPt { double sx = 0, sy = 0; bool ok = false; };
-        auto pts = std::make_shared<std::vector<CandPt>>(ctx->cands.size());
-        (void)RunBootSync(hTray, [ctx, pts]() {
-            for (size_t i = 0; i < ctx->cands.size(); ++i) {
-                try {
-                    auto c = *ctx->cands[i];
-                    if (!c) continue;
-                    winrt::Windows::Foundation::Point p0{0, 0};
-                    auto m = c.TransformToVisual(nullptr).TransformPoint(p0);
-                    (*pts)[i].sx = m.X;
-                    (*pts)[i].sy = m.Y;
-                    (*pts)[i].ok = true;
-                } catch (...) {}
-            }
-        }, 3000);
+        auto scaleCompatible = [scale](const CandInfo& info) -> bool {
+            return (info.xamlScale <= 0.1) || (std::abs(info.xamlScale - scale) <= 0.15);
+        };
 
-        POINT ptCli{0, 0};
-        ClientToScreen(hTray, &ptCli);
-        double bestDist = 1e18;
         int bestIdx = -1;
-        for (size_t i = 0; i < ctx->cands.size(); ++i) {
-            if (!(*pts)[i].ok) continue;
-            double sx = ptCli.x + (*pts)[i].sx;
-            double sy = ptCli.y + (*pts)[i].sy;
-            double cyc = (rcTray.top + rcTray.bottom) * 0.5;
-            double dx = (sx - rcTray.left) > 0 ? (sx - rcTray.left) : (rcTray.left - sx);
-            double dy = sy - cyc; if (dy < 0) dy = -dy;
-            double dist = dx + dy * 4.0;
-            if (sx >= rcTray.left - 160.0 * scale && sx <= rcTray.right + 160.0 * scale && dist < bestDist) {
-                bestDist = dist;
-                bestIdx = static_cast<int>(i);
+        bool anyScreenRect = false;
+        for (const auto& info : ctx->candInfos) {
+            if (info.hasScreenRect) { anyScreenRect = true; break; }
+        }
+
+        // 1) 物理像素真实虚拟屏幕矩形匹配（AutomationPeer::GetBoundingRectangle）
+        if (anyScreenRect) {
+            double bestScore = 1e18;
+            for (size_t i = 0; i < ctx->candInfos.size(); ++i) {
+                const auto& info = ctx->candInfos[i];
+                if (!info.hasScreenRect || !scaleCompatible(info)) continue;
+                double dx = std::abs(info.rectX - static_cast<double>(rcTray.left));
+                double dy = std::abs(info.rectY - static_cast<double>(rcTray.top));
+                double dw = std::abs(info.rectW - trayW);
+                if (dx <= 48.0 && dy <= 48.0 && dw <= 64.0) {
+                    double score = dx + dy * 2.0 + dw;
+                    if (score < bestScore) { bestScore = score; bestIdx = static_cast<int>(i); }
+                }
+            }
+            // 2) DIP 缩放后屏幕矩形兜底匹配
+            if (bestIdx < 0) {
+                bestScore = 1e18;
+                for (size_t i = 0; i < ctx->candInfos.size(); ++i) {
+                    const auto& info = ctx->candInfos[i];
+                    if (!info.hasScreenRect || !scaleCompatible(info)) continue;
+                    double dx = std::abs(info.rectX * scale - static_cast<double>(rcTray.left));
+                    double dy = std::abs(info.rectY * scale - static_cast<double>(rcTray.top));
+                    double dw = std::abs(info.rectW * scale - trayW);
+                    if (dx <= 48.0 * scale && dy <= 48.0 * scale && dw <= 64.0 * scale) {
+                        double score = dx + dy * 2.0 + dw;
+                        if (score < bestScore) { bestScore = score; bestIdx = static_cast<int>(i); }
+                    }
+                }
             }
         }
+
+        // 3) 若屏幕矩形匹配均未命中（例如 XAML Island 返回局部坐标），依次按缩放、主副屏特征、UIA AutomationId 重合度及 HelpText 探针兜底
+        if (bestIdx < 0) {
+            std::vector<size_t> pool;
+            for (size_t i = 0; i < ctx->candInfos.size(); ++i) {
+                if (scaleCompatible(ctx->candInfos[i])) pool.push_back(i);
+            }
+            if (pool.empty()) {
+                for (size_t i = 0; i < ctx->candInfos.size(); ++i) pool.push_back(i);
+            }
+
+            if (pool.size() == 1) {
+                bestIdx = static_cast<int>(pool[0]);
+            }
+
+            if (bestIdx < 0 && pool.size() > 1) {
+                bool wantPrimary = isPrimaryTrayWindow(hTray);
+                std::vector<size_t> filtered;
+                for (size_t idx : pool) {
+                    if (ctx->candInfos[idx].hasPrimaryMarker == wantPrimary) filtered.push_back(idx);
+                }
+                if (!filtered.empty()) pool = std::move(filtered);
+                if (pool.size() == 1) {
+                    bestIdx = static_cast<int>(pool[0]);
+                }
+            }
+
+            if (bestIdx < 0 && pool.size() > 1) {
+                std::vector<std::wstring> uiaIds;
+                QueryTaskListButtonAutoIds(hTray, uiaIds);
+                if (!uiaIds.empty()) {
+                    int bestOverlap = -1;
+                    int tieIdx = -1;
+                    bool tied = false;
+                    for (size_t idx : pool) {
+                        int overlap = 0;
+                        for (const auto& cid : ctx->candInfos[idx].btnAutoIds) {
+                            if (std::find(uiaIds.begin(), uiaIds.end(), cid) != uiaIds.end()) ++overlap;
+                        }
+                        if (overlap > bestOverlap) {
+                            bestOverlap = overlap;
+                            tieIdx = static_cast<int>(idx);
+                            tied = false;
+                        } else if (overlap == bestOverlap) {
+                            tied = true;
+                        }
+                    }
+                    if (bestOverlap > 0 && !tied) {
+                        bestIdx = tieIdx;
+                    }
+                }
+            }
+
+            // 同分辨率双屏且托盘特征与按钮 ID 仍无法唯一区分时，仅对平局候选施加临时 AutomationProperties::HelpText 探针（不改 Name），并在返回前无条件还原
+            if (bestIdx < 0 && pool.size() > 1) {
+                struct ProbeState {
+                    std::vector<size_t> indices;
+                    std::vector<std::wstring> origHelpTexts;
+                    std::vector<std::wstring> tags;
+                    std::vector<bool> mutated;
+                };
+                auto ps = std::make_shared<ProbeState>();
+                ps->indices = pool;
+                ps->origHelpTexts.resize(pool.size());
+                ps->tags.resize(pool.size());
+                ps->mutated.assign(pool.size(), false);
+                ULONGLONG tick = GetTickCount64();
+                for (size_t k = 0; k < pool.size(); ++k) {
+                    ps->tags[k] = L"TMResProbe_" + std::to_wstring(tick) + L"_" + std::to_wstring(pool[k]);
+                }
+
+                bool setOk = RunBootSync(hTray, [ctx, ps]() {
+                    for (size_t k = 0; k < ps->indices.size(); ++k) {
+                        size_t idx = ps->indices[k];
+                        if (idx >= ctx->cands.size() || !ctx->cands[idx] || !*(ctx->cands[idx])) continue;
+                        try {
+                            auto fe = *(ctx->cands[idx]);
+                            ps->origHelpTexts[k] = Automation::AutomationProperties::GetHelpText(fe).c_str();
+                            Automation::AutomationProperties::SetHelpText(fe, ps->tags[k]);
+                            ps->mutated[k] = true;
+                        } catch (...) {}
+                    }
+                }, 3000);
+
+                if (setOk) {
+                    IUIAutomation* pUia = GetWorkerUia();
+                    if (pUia) {
+                        for (int attempt = 0; attempt < 3 && bestIdx < 0; ++attempt) {
+                            if (attempt > 0) Sleep(40);
+                            IUIAutomationElement* pTrayEl = nullptr;
+                            if (SUCCEEDED(pUia->ElementFromHandle(hTray, &pTrayEl)) && pTrayEl) {
+                                for (size_t k = 0; k < ps->indices.size(); ++k) {
+                                    if (!ps->mutated[k]) continue;
+                                    VARIANT vTag;
+                                    VariantInit(&vTag);
+                                    vTag.vt = VT_BSTR;
+                                    vTag.bstrVal = SysAllocString(ps->tags[k].c_str());
+                                    IUIAutomationCondition* pCond = nullptr;
+                                    IUIAutomationElement* pHit = nullptr;
+                                    if (SUCCEEDED(pUia->CreatePropertyCondition(UIA_HelpTextPropertyId, vTag, &pCond)) && pCond &&
+                                        SUCCEEDED(pTrayEl->FindFirst(TreeScope_Descendants, pCond, &pHit)) && pHit) {
+                                        bestIdx = static_cast<int>(ps->indices[k]);
+                                        pHit->Release();
+                                    }
+                                    if (pCond) pCond->Release();
+                                    VariantClear(&vTag);
+                                    if (bestIdx >= 0) break;
+                                }
+                                pTrayEl->Release();
+                            }
+                        }
+                    }
+                }
+
+                // 无条件还原所有被修改的 HelpText（原为空则 ClearValue）
+                (void)RunBootSync(hTray, [ctx, ps]() {
+                    for (size_t k = 0; k < ps->indices.size(); ++k) {
+                        if (!ps->mutated[k]) continue;
+                        size_t idx = ps->indices[k];
+                        if (idx >= ctx->cands.size() || !ctx->cands[idx] || !*(ctx->cands[idx])) continue;
+                        try {
+                            auto fe = *(ctx->cands[idx]);
+                            if (ps->origHelpTexts[k].empty()) {
+                                fe.ClearValue(Automation::AutomationProperties::HelpTextProperty());
+                            } else {
+                                Automation::AutomationProperties::SetHelpText(fe, ps->origHelpTexts[k]);
+                            }
+                        } catch (...) {}
+                    }
+                }, 3000);
+            }
+        }
+
         ctx->matchedIndex = bestIdx;
         bool bindOk = false;
         if (ctx->matchedIndex >= 0) {
@@ -766,6 +1083,10 @@ namespace {
             bar->frameDead.store(false);
             bar->lastPostedValid = false;
             bar->lastPostApplyTick = 0;
+            bar->hasQueriedBoundsOnce = false;
+            bar->lastBoundsQueryTick = 0;
+            bar->settleDueTick = 0;
+            bar->layoutDirty.store(false);
             return true;
         }
         return false;
@@ -779,56 +1100,86 @@ namespace {
     };
 
     // 仅在 ReserveWorkerThread 后台线程调用（严禁在 Explorer 任务栏 UI 线程调用，避免同步 WM_GETOBJECT / COM 重入死锁）
-    static bool QueryAppButtonsBounds(HWND hTray, double& outMinLeft, double& outMaxRight) {
-        outMinLeft = 0.0; outMaxRight = 0.0;
+    // 同时纳入 Taskbar.TaskListButtonAutomationPeer 以及 StartButton / SearchButton / TaskViewButton（不包含 WidgetsButton 与 SystemTray.*）
+    static bool QueryAppButtonsBounds(HWND hTray, double scale, double& outMinLeft, double& outMaxRight, bool& outHasStart) {
+        outMinLeft = 0.0; outMaxRight = 0.0; outHasStart = false;
         if (!hTray || !IsWindow(hTray)) return false;
         RECT rcTray{};
         if (!GetWindowRect(hTray, &rcTray)) return false;
 
-        static IUIAutomation* s_pBoundsUia = nullptr; // 仅 worker 单线程使用（与 QueryTraySystemLeftPx 相同模式）
-        if (!s_pBoundsUia) {
-            IUIAutomation* rawUia = nullptr;
-            HRESULT hr = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&rawUia));
-            if (FAILED(hr) || !rawUia) return false;
-            s_pBoundsUia = rawUia;
-        }
+        IUIAutomation* pUia = GetWorkerUia();
+        if (!pUia) return false;
 
         IUIAutomationElement* pTrayEl = nullptr;
+        IUIAutomationCondition* pC1 = nullptr;
+        IUIAutomationCondition* pC2 = nullptr;
+        IUIAutomationCondition* pC3 = nullptr;
+        IUIAutomationCondition* pC4 = nullptr;
+        IUIAutomationCondition* pOr1 = nullptr;
+        IUIAutomationCondition* pOr2 = nullptr;
         IUIAutomationCondition* pCond = nullptr;
         IUIAutomationElementArray* pArr = nullptr;
         bool ok = false;
-        VARIANT v;
-        VariantInit(&v);
+        VARIANT v1, v2, v3, v4;
+        VariantInit(&v1);
+        VariantInit(&v2);
+        VariantInit(&v3);
+        VariantInit(&v4);
         try {
-            if (SUCCEEDED(s_pBoundsUia->ElementFromHandle(hTray, &pTrayEl)) && pTrayEl) {
-                v.vt = VT_BSTR;
-                v.bstrVal = SysAllocString(L"Taskbar.TaskListButtonAutomationPeer");
-                if (SUCCEEDED(s_pBoundsUia->CreatePropertyCondition(UIA_ClassNamePropertyId, v, &pCond)) && pCond &&
+            if (SUCCEEDED(pUia->ElementFromHandle(hTray, &pTrayEl)) && pTrayEl) {
+                v1.vt = VT_BSTR; v1.bstrVal = SysAllocString(L"Taskbar.TaskListButtonAutomationPeer");
+                v2.vt = VT_BSTR; v2.bstrVal = SysAllocString(L"StartButton");
+                v3.vt = VT_BSTR; v3.bstrVal = SysAllocString(L"SearchButton");
+                v4.vt = VT_BSTR; v4.bstrVal = SysAllocString(L"TaskViewButton");
+                if (SUCCEEDED(pUia->CreatePropertyCondition(UIA_ClassNamePropertyId, v1, &pC1)) && pC1 &&
+                    SUCCEEDED(pUia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v2, &pC2)) && pC2 &&
+                    SUCCEEDED(pUia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v3, &pC3)) && pC3 &&
+                    SUCCEEDED(pUia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v4, &pC4)) && pC4 &&
+                    SUCCEEDED(pUia->CreateOrCondition(pC1, pC2, &pOr1)) && pOr1 &&
+                    SUCCEEDED(pUia->CreateOrCondition(pC3, pC4, &pOr2)) && pOr2 &&
+                    SUCCEEDED(pUia->CreateOrCondition(pOr1, pOr2, &pCond)) && pCond &&
                     SUCCEEDED(pTrayEl->FindAll(TreeScope_Descendants, pCond, &pArr)) && pArr) {
                     int len = 0;
                     pArr->get_Length(&len);
                     double minL = 0.0, maxR = 0.0;
                     int cnt = 0;
+                    bool foundStart = false;
                     for (int i = 0; i < len && i < 120; ++i) {
                         IUIAutomationElement* pEl = nullptr;
                         if (SUCCEEDED(pArr->GetElement(i, &pEl)) && pEl) {
                             RECT rc{};
                             if (SUCCEEDED(pEl->get_CurrentBoundingRectangle(&rc))) {
-                                if (rc.right > rc.left && rc.bottom > rc.top && rc.top >= rcTray.top - 30 && rc.left >= rcTray.left - 30) {
+                                if (rc.right > rc.left && rc.bottom > rc.top &&
+                                    rc.top >= rcTray.top - 30 && rc.bottom <= rcTray.bottom + 30 &&
+                                    rc.left >= rcTray.left - 30 && rc.right <= rcTray.right + 30) {
                                     if (cnt == 0 || rc.left < minL) minL = static_cast<double>(rc.left);
                                     if (cnt == 0 || rc.right > maxR) maxR = static_cast<double>(rc.right);
                                     ++cnt;
+                                    if (!foundStart) {
+                                        BSTR bstrId = nullptr;
+                                        if (SUCCEEDED(pEl->get_CurrentAutomationId(&bstrId)) && bstrId) {
+                                            if (wcscmp(bstrId, L"StartButton") == 0) foundStart = true;
+                                        }
+                                        if (bstrId) SysFreeString(bstrId);
+                                    }
                                 }
                             }
                             pEl->Release();
                         }
                     }
                     if (cnt > 0) {
-                        outMinLeft = minL; outMaxRight = maxR; ok = true;
+                        if (!foundStart) {
+                            minL = DMax(static_cast<double>(rcTray.left), minL - kStartBtnFallbackDip * scale);
+                        }
+                        outMinLeft = minL;
+                        outMaxRight = maxR;
+                        outHasStart = foundStart;
+                        ok = true;
                     } else {
-                        // 完全没有应用按钮时视为占宽为 0（既不触发拥挤，也允许安全退回纯原生）
+                        // 完全没有按钮时视为占宽为 0（既不触发拥挤，也允许安全退回纯原生）
                         outMinLeft = static_cast<double>(rcTray.right);
                         outMaxRight = static_cast<double>(rcTray.left);
+                        outHasStart = false;
                         ok = true;
                     }
                 }
@@ -836,8 +1187,17 @@ namespace {
         } catch (...) { ok = false; }
         if (pArr) pArr->Release();
         if (pCond) pCond->Release();
+        if (pOr2) pOr2->Release();
+        if (pOr1) pOr1->Release();
+        if (pC4) pC4->Release();
+        if (pC3) pC3->Release();
+        if (pC2) pC2->Release();
+        if (pC1) pC1->Release();
         if (pTrayEl) pTrayEl->Release();
-        VariantClear(&v);
+        VariantClear(&v1);
+        VariantClear(&v2);
+        VariantClear(&v3);
+        VariantClear(&v4);
         return ok;
     }
 
@@ -864,9 +1224,19 @@ namespace {
             bar->lastAppliedMarginRightDip = -1.0;
             bar->lastAppliedMarginLeftDip = -1.0;
             bar->useMarginReserve = false;
+            bar->lastAppliedMode = -1;
             bar->cleanedNativeOnce.store(true);
             EnsureLayoutEventHook(bar, rep);
         }
+
+        //   1.5 模式切换（右停靠 <-> 左停靠）：先 ClearValue 清掉另一侧旧 Margin，避免双边残留
+        if (bar->lastAppliedMode != -1 && bar->lastAppliedMode != mode) {
+            try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
+            bar->useMarginReserve = false;
+            bar->lastAppliedMarginLeftDip = -1.0;
+            bar->lastAppliedMarginRightDip = -1.0;
+        }
+        bar->lastAppliedMode = mode;
 
         //   2. 统一 DIP 缩放计算原生内部右侧系统预留量 R_true_px（主屏与副屏分开兜底宽，避免副屏误用主屏宽兜底）
         bool isPrimaryTray = (bar->hTray == FindWindowW(L"Shell_TrayWnd", nullptr));
@@ -881,39 +1251,37 @@ namespace {
         double maxAppRight = bar->evMaxAppRightPx.load();
         bool hasBounds = bar->evBoundsValid.load();
 
-        //   3. 双态状态机迁移（带物理迟滞回差与紧凑态确认，避免临界点乒乓切换；边界缓存未就绪时保持当前态不盲动）
+        //   3. 布局策略：
+        //      - mode == 1（左停靠 TM）：直接维持稳定的单边 Margin.Left 预留边界，彻底消除 0 <-> ~370 DIP 阶跃跳变与覆盖 TM；
+        //        关闭 TM、禁用开关或切回右停靠时 ClearValue(Margin) 还原。
+        //      - mode == 0（右保护）：双态状态机（纯原生居中态 <-> 单边 Margin.Right 预留态），带迟滞回差与原生居中预测防乒乓。
         double mRightTargetDip = bar->origMargin.Right;
         double mLeftTargetDip = bar->origMargin.Left;
 
-        if (!hasBounds) {
-            // 保持当前 bar->useMarginReserve 不变
-        } else if (mode == 1) {
-            // 左保护：左保护红线 targetBoundaryPx 为 TM 右边缘 + 间距；单边 Margin.Left 将紧凑左贴边界内移至红线处
-            double mLeftAddPx = DMax(0.0, targetBoundaryPx - static_cast<double>(rcTray.left));
+        if (mode == 1) {
+            double maxSafeLeftPx = DMax(0.0, static_cast<double>(rcTray.right - rcTray.left) - R_true_px - 80.0 * scale);
+            double mLeftAddPx = DMin(DMax(0.0, targetBoundaryPx - static_cast<double>(rcTray.left)), maxSafeLeftPx);
             mLeftTargetDip = bar->origMargin.Left + mLeftAddPx / scale;
-            if (!bar->useMarginReserve) {
-                if (hasBounds && minAppLeft <= targetBoundaryPx + kEnterSlackDip * scale) {
-                    bar->useMarginReserve = true;
-                }
-            } else {
-                bool notCompactSpread = hasBounds && (maxAppRight < static_cast<double>(rcTray.right) - R_true_px - 20.0 * scale);
-                if (hasBounds && notCompactSpread && minAppLeft > targetBoundaryPx + kExitHystDip * scale) {
-                    bar->useMarginReserve = false;
-                }
-            }
-        } else {
+            bar->useMarginReserve = (mLeftAddPx > 0.5);
+        } else if (hasBounds) {
             // 右侧保护（默认，含无 TM 屏保护本屏托盘）：红线 targetBoundaryPx 为保护左边界
             double mRightAddPx = DMax(0.0, (static_cast<double>(rcTray.right) - R_true_px) - targetBoundaryPx);
             mRightTargetDip = bar->origMargin.Right + mRightAddPx / scale;
             if (!bar->useMarginReserve) {
-                if (hasBounds && maxAppRight >= targetBoundaryPx - kEnterSlackDip * scale) {
+                if (maxAppRight >= targetBoundaryPx - kEnterSlackDip * scale) {
                     bar->useMarginReserve = true;
                 }
             } else {
-                // 紧凑左贴时应用按钮距容器左边缘仅约 33~45 DIP，取 60 DIP 即可区分紧凑态，避免窄屏/多固定图标卡死在 200 DIP 阈值上
-                double minLeftNotCompactPx = static_cast<double>(rcTray.left) + kNonCompactMinLeftDip * scale;
+                // 纳入「开始」按钮后紧凑态左缘贴近 0 DIP，取 20 DIP；未匹配到开始按钮时退回 60 DIP 兜底
+                bool hasStart = bar->evHasStartBtn.load();
+                double nonCompactThreshDip = hasStart ? kNonCompactMinLeftDip : kNonCompactMinLeftFallbackDip;
+                double minLeftNotCompactPx = static_cast<double>(rcTray.left) + nonCompactThreshDip * scale;
                 bool notCompactSpread = (minAppLeft > minLeftNotCompactPx);
-                if (notCompactSpread && maxAppRight < targetBoundaryPx - kExitHystDip * scale) {
+                double trayCenterPx = 0.5 * (static_cast<double>(rcTray.left) + static_cast<double>(rcTray.right));
+                double groupWidthPx = DMax(0.0, maxAppRight - minAppLeft);
+                double predictedNativeRightPx = trayCenterPx + 0.5 * groupWidthPx;
+                bool nativeWillBeClear = (predictedNativeRightPx < targetBoundaryPx - kNativeExitBufferDip * scale);
+                if (notCompactSpread && maxAppRight < targetBoundaryPx - kExitHystDip * scale && nativeWillBeClear) {
                     bar->useMarginReserve = false;
                 }
             }
@@ -978,6 +1346,12 @@ namespace {
                 return;
             }
             try {
+                if (!frame->IsLoaded() || !rep->IsLoaded()) {
+                    bar->applied.store(false);
+                    bar->cleanedNativeOnce.store(false);
+                    bar->frameDead.store(true);
+                    return;
+                }
                 (void)frame->ActualWidth();
                 (void)rep->ActualWidth();
             } catch (...) {
@@ -995,36 +1369,23 @@ namespace {
         }
     };
 
-    // LayoutUpdated 事件回调：只在 UI 线程投递 PostMessage 异步任务，绝不直接改 XAML 属性；60ms 最小间隔合并去抖
+    // LayoutUpdated 事件回调：仅置位 layoutDirty 并按去抖节流唤醒 worker；由 worker 先查 UIA 拿到最新边界再投递 ApplyTask
     static void EnsureLayoutEventHook(const std::shared_ptr<BarState>& bar, const FrameworkElement& rep) {
         if (!bar || !rep || bar->eventHookActive.load()) return;
         try {
             std::weak_ptr<BarState> weakBar = bar;
-            bar->evFrame = bar->frame;
             bar->evRep = bar->rep;
             auto handler = winrt::Windows::Foundation::EventHandler<winrt::Windows::Foundation::IInspectable>(
                 [weakBar](winrt::Windows::Foundation::IInspectable const&, winrt::Windows::Foundation::IInspectable const&) {
                     auto sb = weakBar.lock();
-                    if (!sb || !sb->eventHookActive.load() || sb->applyInFlight.load()) return;
-                    HWND hMsg = reinterpret_cast<HWND>(sb->hMsgWndAtomic.load());
-                    if (!hMsg || !IsWindow(hMsg)) return;
-                    if (!sb->evRep || !*(sb->evRep) || !sb->evFrame || !*(sb->evFrame)) return;
-
+                    if (!sb || !sb->eventHookActive.load()) return;
+                    sb->layoutDirty.store(true);
                     ULONGLONG nowT = GetTickCount64();
-                    ULONGLONG lastT = sb->lastEventPostTick.load();
-                    if (lastT != 0 && nowT - lastT < kEventThrottleMs) return;
-                    if (!sb->lastEventPostTick.compare_exchange_strong(lastT, nowT)) return;
-
-                    double tPx = sb->evTargetPx.load();
-                    double sPx = sb->evSysLeftPx.load();
-                    double sc = sb->evScale.load();
-                    int md = sb->evMode.load();
-                    if (tPx <= 0.0 || sc <= 0.0) return;
-
-                    auto task = std::make_shared<ApplyTask>(sb, sb->evFrame, sb->evRep, tPx, sPx, sc, md);
-                    sb->applyInFlight.store(true);
-                    if (!PostTaskAsync(hMsg, task)) {
-                        sb->applyInFlight.store(false);
+                    ULONGLONG lastT = sb->lastLayoutWakeTick.load();
+                    if (lastT == 0 || nowT - lastT >= kEventThrottleMs) {
+                        if (sb->lastLayoutWakeTick.compare_exchange_strong(lastT, nowT)) {
+                            WakeWorker();
+                        }
                     }
                 });
             bar->layoutUpdatedToken = rep.LayoutUpdated(handler);
@@ -1044,9 +1405,9 @@ namespace {
             }
             bar->layoutUpdatedToken = winrt::event_token{};
         }
-        bar->evFrame = nullptr;
         bar->evRep = nullptr;
         bar->useMarginReserve = false;
+        bar->lastAppliedMode = -1;
         bar->lastAppliedMarginRightDip = -1.0;
         bar->lastAppliedMarginLeftDip = -1.0;
     }
@@ -1174,6 +1535,9 @@ namespace {
         DWORD cachedTmPid = 0;
         LONG lastTmHb = -1;
         ULONGLONG lastTmHbTick = 0;
+        uint64_t lastAckedRootsGen = 0;
+        LONG pendingRefreshReq = 0;
+        ULONGLONG lastRootRefreshReqTick = 0;
     };
 
     struct EnumTrayCtx {
@@ -1209,21 +1573,18 @@ namespace {
         RECT rcTray{};
         if (!GetWindowRect(hTray, &rcTray)) return 0.0;
         double minX = 0.0;
-        static IUIAutomation* s_pUia = nullptr; // 仅 worker 单线程使用
-        if (!s_pUia) {
-            HRESULT hrUia = CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&s_pUia));
-            if (FAILED(hrUia) || !s_pUia) { s_pUia = nullptr; return 0.0; }
-        }
+        IUIAutomation* pUia = GetWorkerUia();
+        if (!pUia) return 0.0;
         IUIAutomationElement* pTrayEl = nullptr;
         IUIAutomationCondition* pCond = nullptr;
         IUIAutomationElementArray* pArr = nullptr;
         try {
-            if (SUCCEEDED(s_pUia->ElementFromHandle(hTray, &pTrayEl)) && pTrayEl) {
+            if (SUCCEEDED(pUia->ElementFromHandle(hTray, &pTrayEl)) && pTrayEl) {
                 VARIANT v;
                 VariantInit(&v);
                 v.vt = VT_I4;
                 v.lVal = 50000; // Button
-                if (SUCCEEDED(s_pUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &pCond)) && pCond) {
+                if (SUCCEEDED(pUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &pCond)) && pCond) {
                     if (SUCCEEDED(pTrayEl->FindAll(TreeScope_Descendants, pCond, &pArr)) && pArr) {
                         int len = 0;
                         pArr->get_Length(&len);
@@ -1287,20 +1648,35 @@ namespace {
         return hTray != nullptr && hTray == FindWindowW(L"Shell_TrayWnd", nullptr);
     }
 
-    static void WorkerOneStep(SharedMemClient* shm, WorkerCtx* ctx) {
+    static DWORD WorkerOneStep(SharedMemClient* shm, WorkerCtx* ctx) {
+        DWORD nextWaitMs = kWorkerIdleWaitMs;
         try {
             HWND hTrayNow = FindWindowW(L"Shell_TrayWnd", nullptr);
             DWORD curTrayPid = 0;
             if (hTrayNow) GetWindowThreadProcessId(hTrayNow, &curTrayPid);
             if (curTrayPid != GetCurrentProcessId()) {
                 g_bars.clear();
-                return;
+                return nextWaitMs;
             }
-            if (!shm->OpenExisting()) return;
+            if (!shm->OpenExisting()) return nextWaitMs;
 
             TMReserveShared* sh = shm->p;
-            if (!sh) return;
-            if (sh->magic != TM_SHARED_MAGIC || sh->version != TM_SHARED_VERSION) return;
+            if (!sh) return nextWaitMs;
+            if (sh->magic != TM_SHARED_MAGIC || sh->version != TM_SHARED_VERSION) return nextWaitMs;
+
+            uint64_t curGen = g_rootsGeneration.load();
+            if (curGen != ctx->lastAckedRootsGen) {
+                ctx->lastAckedRootsGen = curGen;
+                if (ctx->pendingRefreshReq > 0) {
+                    InterlockedExchange(&sh->rootRefreshAck, ctx->pendingRefreshReq);
+                }
+                for (auto& b : g_bars) {
+                    if (!b->rep || !b->frame) {
+                        b->lastLocateTryTick = 0;
+                        b->locateFailCount = 0;
+                    }
+                }
+            }
 
             std::vector<HWND> trays;
             CollectAllTrays(trays);
@@ -1368,7 +1744,7 @@ namespace {
                     DispatchRestore(b);
                 }
                 InterlockedExchange(&sh->dllStatus, (g_restoreOutstanding.load() <= 0) ? 3 : 4);
-                return;
+                return nextWaitMs;
             }
 
             ULONGLONG nowTick = GetTickCount64();
@@ -1387,7 +1763,13 @@ namespace {
                 if (!GetWindowRect(hTray, &rcTray)) continue;
                 double scale = GetScaleForHwnd(hTray);
 
-                if (bar->cachedSysLeftPx <= 0.0 || nowTick - bar->sysLeftTick > 2000) {
+                bool trayGeomChanged = !bar->lastPostedValid
+                    || bar->lastPostedScale != scale
+                    || bar->lastPostedTrayRect.left != rcTray.left
+                    || bar->lastPostedTrayRect.top != rcTray.top
+                    || bar->lastPostedTrayRect.right != rcTray.right
+                    || bar->lastPostedTrayRect.bottom != rcTray.bottom;
+                if (bar->cachedSysLeftPx <= 0.0 || trayGeomChanged || nowTick - bar->sysLeftTick >= kSysTrayRefreshMs) {
                     double q = QueryTraySystemLeftPx(hTray);
                     if (q > 0.0) bar->cachedSysLeftPx = q;
                     bar->sysLeftTick = nowTick;
@@ -1406,7 +1788,12 @@ namespace {
                     bar->frame = nullptr;
                     bar->rep = nullptr;
                     bar->lastLocateTryTick = 0;
+                    bar->locateFailCount = 0;
                     bar->lastPostedValid = false;
+                    bar->hasQueriedBoundsOnce = false;
+                    bar->lastBoundsQueryTick = 0;
+                    bar->settleDueTick = 0;
+                    bar->layoutDirty.store(false);
 
                     HWND hMsg = reinterpret_cast<HWND>(bar->hMsgWndAtomic.load());
                     bool posted = (hMsg && IsWindow(hMsg)) ? PostTaskAsync(hMsg, cleanup) : false;
@@ -1422,9 +1809,24 @@ namespace {
 
                 // 若绑定对象存在但句柄已失效（极端情况），直接清理重新定位
                 if (!bar->rep || !bar->frame) {
-                    if (nowTick - bar->lastLocateTryTick > 2000) {
+                    if (bar->lastLocateTryTick == 0 || nowTick - bar->lastLocateTryTick > 2000) {
                         bar->lastLocateTryTick = nowTick;
-                        LocateMainFrameForTray(hTray, bar);
+                        if (LocateMainFrameForTray(hTray, bar)) {
+                            bar->locateFailCount = 0;
+                        } else {
+                            bar->locateFailCount++;
+                            bool rootsEmpty = false;
+                            {
+                                std::lock_guard<std::mutex> lk(g_cachedRootsMtx);
+                                rootsEmpty = g_cachedRoots.empty();
+                            }
+                            int thresh = rootsEmpty ? 1 : 2;
+                            if (bar->locateFailCount >= thresh &&
+                                (ctx->lastRootRefreshReqTick == 0 || nowTick - ctx->lastRootRefreshReqTick >= 10000)) {
+                                ctx->lastRootRefreshReqTick = nowTick;
+                                ctx->pendingRefreshReq = InterlockedIncrement(&sh->rootRefreshReq);
+                            }
+                        }
                     }
                     if (!bar->rep || !bar->frame) continue;
                 }
@@ -1450,8 +1852,8 @@ namespace {
                     targetBoundaryPx = sysLeftPx - kGapDip * scale;
                 }
 
-                // 低频触发 + 输入变化即时触发：
-                //   稳态下仅每 kSteadyCheckMs（1 秒）自检一次 MaxWidth 是否被外部重置；其余时刻不投递任何任务
+                // 事件驱动 + 输入变化即时触发 + 低频兜底：
+                //   LayoutUpdated 仅唤醒 worker；此处先执行 UIA 查询取得最新边界，再决定是否投递 ApplyTask
                 bool neverApplied = !bar->applied.load();
                 bool inputChanged = !bar->lastPostedValid
                     || bar->lastPostedTargetPx != targetBoundaryPx
@@ -1465,71 +1867,113 @@ namespace {
                     || bar->lastPostedTrayRect.bottom != rcTray.bottom;
                 bool steadyDue = (nowTick - bar->lastPostApplyTick >= kSteadyCheckMs);
 
-                // UIA 查询应用按钮左右边界只在 worker 后台线程执行（UI 线程零 UIA 调用，杜绝 COM 重入与死锁）
+                bool layoutTriggered = bar->layoutDirty.exchange(false);
+                if (layoutTriggered) {
+                    bar->settleDueTick = nowTick + kLayoutSettleMs;
+                }
+                bool settleDue = (bar->settleDueTick != 0 && nowTick >= bar->settleDueTick);
+                if (settleDue) {
+                    bar->settleDueTick = 0;
+                }
+
+                ULONGLONG uiaInterval = bar->eventHookActive.load() ? kIdleUiaFallbackMs : kSteadyCheckMs;
+                bool needBoundsQuery = !bar->hasQueriedBoundsOnce
+                    || layoutTriggered
+                    || settleDue
+                    || inputChanged
+                    || neverApplied
+                    || (nowTick - bar->lastBoundsQueryTick >= uiaInterval);
+
+                // UIA 查询按钮（含开始/搜索/任务视图）左右边界只在 worker 后台线程执行（UI 线程零 UIA 调用，杜绝 COM 重入与死锁）
                 bool boundsChanged = false;
-                {
+                if (needBoundsQuery) {
                     double qMinL = 0.0, qMaxR = 0.0;
-                    if (QueryAppButtonsBounds(hTray, qMinL, qMaxR)) {
+                    bool qHasStart = false;
+                    if (QueryAppButtonsBounds(hTray, scale, qMinL, qMaxR, qHasStart)) {
                         boundsChanged = !bar->hasQueriedBoundsOnce
                             || std::abs(qMaxR - bar->lastQueriedMaxRight) > 3.0
-                            || std::abs(qMinL - bar->lastQueriedMinLeft) > 3.0;
+                            || std::abs(qMinL - bar->lastQueriedMinLeft) > 3.0
+                            || qHasStart != bar->evHasStartBtn.load();
                         bar->evMinAppLeftPx.store(qMinL);
                         bar->evMaxAppRightPx.store(qMaxR);
+                        bar->evHasStartBtn.store(qHasStart);
                         bar->evBoundsValid.store(true);
                         bar->lastQueriedMinLeft = qMinL;
                         bar->lastQueriedMaxRight = qMaxR;
                         bar->hasQueriedBoundsOnce = true;
                     }
+                    bar->lastBoundsQueryTick = nowTick;
                 }
 
-                bar->evTargetPx.store(targetBoundaryPx);
-                bar->evSysLeftPx.store(sysLeftPx);
-                bar->evScale.store(scale);
-                bar->evMode.store(mode);
-                if ((neverApplied || inputChanged || steadyDue || boundsChanged) && !bar->applyInFlight.load()) {
-                    auto task = std::make_shared<ApplyTask>(bar, bar->frame, bar->rep,
-                        targetBoundaryPx, sysLeftPx, scale, mode);
-                    bar->applyInFlight.store(true);
-                    if (PostTaskAsync(bar->hMsgWnd, task)) {
-                        bar->lastPostedValid = true;
-                        bar->lastPostedTargetPx = targetBoundaryPx;
-                        bar->lastPostedMode = mode;
-                        bar->lastPostedIsTm = isTmBar;
-                        bar->lastPostedScale = scale;
-                        bar->lastPostedSysLeftPx = sysLeftPx;
-                        bar->lastPostedTrayRect = rcTray;
-                        bar->lastPostApplyTick = nowTick;
-                        bar->evTargetPx.store(targetBoundaryPx);
-                        bar->evSysLeftPx.store(sysLeftPx);
-                        bar->evScale.store(scale);
-                        bar->evMode.store(mode);
-                        if (isTmBar) {
-                            InterlockedExchange(&sh->slotLeftScreen, static_cast<LONG>(std::llround(targetBoundaryPx)));
-                            InterlockedExchange(&sh->slotTrayLeft, static_cast<LONG>(std::llround(sysLeftPx)));
+                if (neverApplied || inputChanged || steadyDue || boundsChanged || layoutTriggered || settleDue) {
+                    if (!bar->applyInFlight.load()) {
+                        auto task = std::make_shared<ApplyTask>(bar, bar->frame, bar->rep,
+                            targetBoundaryPx, sysLeftPx, scale, mode);
+                        bar->applyInFlight.store(true);
+                        if (PostTaskAsync(bar->hMsgWnd, task)) {
+                            bar->lastPostedValid = true;
+                            bar->lastPostedTargetPx = targetBoundaryPx;
+                            bar->lastPostedMode = mode;
+                            bar->lastPostedIsTm = isTmBar;
+                            bar->lastPostedScale = scale;
+                            bar->lastPostedSysLeftPx = sysLeftPx;
+                            bar->lastPostedTrayRect = rcTray;
+                            bar->lastPostApplyTick = nowTick;
+                            if (isTmBar) {
+                                InterlockedExchange(&sh->slotLeftScreen, static_cast<LONG>(std::llround(targetBoundaryPx)));
+                                InterlockedExchange(&sh->slotTrayLeft, static_cast<LONG>(std::llround(sysLeftPx)));
+                            }
+                        } else {
+                            bar->applyInFlight.store(false);
+                            bar->hMsgWnd = nullptr;
+                            bar->hMsgWndAtomic.store(0);
+                            bar->lastMsgWndTryTick = 0;
                         }
-                    } else {
-                        bar->applyInFlight.store(false);
-                        bar->hMsgWnd = nullptr;
-                        bar->lastMsgWndTryTick = 0;
+                    } else if (layoutTriggered || boundsChanged) {
+                        ULONGLONG soon = nowTick + 60;
+                        if (bar->settleDueTick == 0 || soon < bar->settleDueTick) {
+                            bar->settleDueTick = soon;
+                        }
                     }
                 }
+
+                if (bar->settleDueTick != 0) {
+                    ULONGLONG rem = (bar->settleDueTick > nowTick) ? (bar->settleDueTick - nowTick) : 20;
+                    DWORD waitCand = static_cast<DWORD>(rem < 20 ? 20 : rem);
+                    if (waitCand < nextWaitMs) nextWaitMs = waitCand;
+                }
+
                 if (bar->applied.load()) anyApplied = true;
             }
 
             InterlockedExchange(&sh->dllStatus, anyApplied ? 2 : 4);
         } catch (...) {}
+        return nextWaitMs;
     }
 
     static DWORD WINAPI ReserveWorkerThread(LPVOID) {
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         (void)hrCo;
+        HANDLE hWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        g_hWakeWorker.store(hWake);
         auto shm = std::make_unique<SharedMemClient>();
         auto ctx = std::make_unique<WorkerCtx>();
+        DWORD nextWaitMs = kWorkerIdleWaitMs;
         for (;;) {
-            Sleep(kWorkerLoopSleepMs);
+            if (hWake) {
+                WaitForSingleObject(hWake, nextWaitMs);
+            } else {
+                Sleep(nextWaitMs);
+            }
             try {
-                WorkerOneStep(shm.get(), ctx.get());
-            } catch (...) {}
+                nextWaitMs = WorkerOneStep(shm.get(), ctx.get());
+            } catch (...) {
+                nextWaitMs = kWorkerIdleWaitMs;
+            }
+        }
+        if (hWake) {
+            g_hWakeWorker.store(nullptr);
+            CloseHandle(hWake);
         }
         CoUninitialize();
         return 0;
@@ -1544,14 +1988,13 @@ namespace {
             HRESULT hr = pUnkSite->QueryInterface(__uuidof(IXamlDiagnostics), diag.put_void());
             if (FAILED(hr) || !diag) return S_OK;
 
-            g_diag = diag;
-            // Resolve handle->IInspectable in SetSite's native COM call context (the only context where it works reliably).
-            bool needResolve = false;
             {
-                std::lock_guard<std::mutex> lk(g_cachedRootsMtx);
-                needResolve = g_cachedRoots.empty();
+                std::lock_guard<std::mutex> lk(g_diagMtx);
+                g_diag = diag;
             }
-            if (needResolve) ResolveAndCacheVisualRoots(diag);
+            // Resolve handle->IInspectable in SetSite's native COM call context (the only context where it works reliably).
+            // Always allow refresh on subsequent IXDE activations (hotplug / XAML root rebuild).
+            ResolveAndCacheVisualRoots(diag);
 
             static std::atomic<bool> started{false};
             bool expected = false;

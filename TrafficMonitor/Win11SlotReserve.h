@@ -33,6 +33,7 @@ private:
     bool m_wasEnabled{ false };
     bool m_hasValidSlot{ false };   //是否已向模块写入过合法的 TM 屏幕槽位坐标
     LONG m_lastDllHb{ -1 };
+    LONG m_lastHandledRefreshReq{ 0 };
     ULONGLONG m_lastDllHbTick{ 0 };
     ULONGLONG m_lastHbWriteTick{ 0 };
     ULONGLONG m_lastInjectTick{ 0 };
