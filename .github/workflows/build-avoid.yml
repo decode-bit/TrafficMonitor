@@ -26,6 +26,7 @@ jobs:
       tag: ${{ steps.ver.outputs.tag }}
     steps:
       - name: Compute next v1.86.N-avoid tag
+        id: ver
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -47,6 +48,7 @@ jobs:
           }
           Write-Output "Resolved next release tag: $tag (existing v1.86.x-avoid tags: $($tags.Count))"
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
   build_slot:
     name: Build TMTaskbarReserve Slot DLL
     runs-on: windows-2022
