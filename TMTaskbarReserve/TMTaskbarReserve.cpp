@@ -520,6 +520,7 @@ namespace {
         // 仅由 UI 线程任务内读写（worker 绝不读写该字段）
         double lastAppliedMaxWDip = -1.0;           // 兼容保留字段
         bool useMarginReserve = false;              // 双态状态：false=纯原生居中态(ClearValue)，true=单边 Margin 预留态
+        bool leftCompactReserve = false;            // 左停靠模式是否已进入紧凑溢流态（带迟滞防乒乓）
         int lastAppliedMode = -1;                   // 上次施加的保护模式（0=右保护，1=左保护），切换时强制 ClearValue 防残留
         Thickness origMargin{0, 0, 0, 0};           // 首次 ClearValue 后的原生 Margin
         double lastAppliedMarginRightDip = -1.0;    // 单边预留态幂等缓存（-1 表示当前为纯原生 ClearValue）
@@ -1224,6 +1225,7 @@ namespace {
             bar->lastAppliedMarginRightDip = -1.0;
             bar->lastAppliedMarginLeftDip = -1.0;
             bar->useMarginReserve = false;
+            bar->leftCompactReserve = false;
             bar->lastAppliedMode = -1;
             bar->cleanedNativeOnce.store(true);
             EnsureLayoutEventHook(bar, rep);
@@ -1233,6 +1235,7 @@ namespace {
         if (bar->lastAppliedMode != -1 && bar->lastAppliedMode != mode) {
             try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
             bar->useMarginReserve = false;
+            bar->leftCompactReserve = false;
             bar->lastAppliedMarginLeftDip = -1.0;
             bar->lastAppliedMarginRightDip = -1.0;
         }
@@ -1252,17 +1255,56 @@ namespace {
         bool hasBounds = bar->evBoundsValid.load();
 
         //   3. 布局策略：
-        //      - mode == 1（左停靠 TM）：直接维持稳定的单边 Margin.Left 预留边界，彻底消除 0 <-> ~370 DIP 阶跃跳变与覆盖 TM；
-        //        关闭 TM、禁用开关或切回右停靠时 ClearValue(Margin) 还原。
+        //      - mode == 1（左停靠 TM）：三区连续开环模型（仅依赖按钮群总宽 groupWidthPx 与红线位置，消除过冲回弹）：
+        //          · 宽松区（nativeLeft >= targetBoundaryPx）：保持 ClearValue（Margin.Left = 0），TM 宽变化零位移；
+        //          · 过渡区（nativeLeft < targetBoundaryPx）：连续按 M = 2 * (targetBoundaryPx - nativeLeftPx) 右移，
+        //            使居中排布的按钮组左缘精确贴合保护红线；
+        //          · 紧凑溢流区（带迟滞）：切至 mLeftFullPx。
         //      - mode == 0（右保护）：双态状态机（纯原生居中态 <-> 单边 Margin.Right 预留态），带迟滞回差与原生居中预测防乒乓。
         double mRightTargetDip = bar->origMargin.Right;
         double mLeftTargetDip = bar->origMargin.Left;
 
         if (mode == 1) {
-            double maxSafeLeftPx = DMax(0.0, static_cast<double>(rcTray.right - rcTray.left) - R_true_px - 80.0 * scale);
-            double mLeftAddPx = DMin(DMax(0.0, targetBoundaryPx - static_cast<double>(rcTray.left)), maxSafeLeftPx);
-            mLeftTargetDip = bar->origMargin.Left + mLeftAddPx / scale;
-            bar->useMarginReserve = (mLeftAddPx > 0.5);
+            if (hasBounds) {
+                double trayLeftPx = static_cast<double>(rcTray.left);
+                double trayRightPx = static_cast<double>(rcTray.right);
+                double trayCenterPx = 0.5 * (trayLeftPx + trayRightPx);
+                double rightLimitPx = trayRightPx - R_true_px;
+                double maxSafeLeftPx = DMax(0.0, (trayRightPx - trayLeftPx) - R_true_px - 80.0 * scale);
+                double mLeftFullPx = DMin(DMax(0.0, targetBoundaryPx - trayLeftPx), maxSafeLeftPx);
+
+                double groupWidthPx = DMax(0.0, maxAppRight - minAppLeft);
+                double nativeLeftPx = trayCenterPx - 0.5 * groupWidthPx;
+
+                if (!bar->leftCompactReserve) {
+                    if (groupWidthPx > 0.5 &&
+                        (targetBoundaryPx + groupWidthPx >= rightLimitPx - 20.0 * scale ||
+                         maxAppRight >= rightLimitPx - 20.0 * scale)) {
+                        bar->leftCompactReserve = true;
+                    }
+                } else {
+                    if (maxAppRight < rightLimitPx - 40.0 * scale &&
+                        targetBoundaryPx + groupWidthPx < rightLimitPx - 80.0 * scale) {
+                        bar->leftCompactReserve = false;
+                    }
+                }
+
+                double mLeftAddPx = 0.0;
+                if (bar->leftCompactReserve) {
+                    mLeftAddPx = mLeftFullPx;
+                } else if (groupWidthPx > 0.5 && nativeLeftPx < targetBoundaryPx) {
+                    mLeftAddPx = DMin(2.0 * (targetBoundaryPx - nativeLeftPx), mLeftFullPx);
+                }
+
+                if (mLeftAddPx <= 1.0) {
+                    bar->useMarginReserve = false;
+                } else {
+                    mLeftTargetDip = bar->origMargin.Left + mLeftAddPx / scale;
+                    bar->useMarginReserve = true;
+                }
+            } else if (bar->lastAppliedMarginLeftDip >= 0.0) {
+                mLeftTargetDip = bar->lastAppliedMarginLeftDip;
+            }
         } else if (hasBounds) {
             // 右侧保护（默认，含无 TM 屏保护本屏托盘）：红线 targetBoundaryPx 为保护左边界
             double mRightAddPx = DMax(0.0, (static_cast<double>(rcTray.right) - R_true_px) - targetBoundaryPx);
@@ -1300,10 +1342,10 @@ namespace {
                 if (mode == 1) {
                     double curL = mLeftTargetDip;
                     try { curL = rep.Margin().Left; } catch (...) {}
-                    if (bar->lastAppliedMarginLeftDip < 0.0 || std::abs(curL - mLeftTargetDip) > 0.25) {
+                    if (bar->lastAppliedMarginLeftDip < 0.0 || std::abs(curL - mLeftTargetDip) > 1.5) {
                         rep.Margin(Thickness(mLeftTargetDip, bar->origMargin.Top, bar->origMargin.Right, bar->origMargin.Bottom));
+                        bar->lastAppliedMarginLeftDip = mLeftTargetDip;
                     }
-                    bar->lastAppliedMarginLeftDip = mLeftTargetDip;
                 } else {
                     double curR = mRightTargetDip;
                     try { curR = rep.Margin().Right; } catch (...) {}
@@ -1494,6 +1536,7 @@ namespace {
             if (bar) {
                 bar->applied.store(false);
                 bar->cleanedNativeOnce.store(false);
+                bar->leftCompactReserve = false;
             }
             Settle(); // 所有清理与计数结算完成后才释放 restoreInFlight，外层据此把 dllStatus 置为 3
         }
