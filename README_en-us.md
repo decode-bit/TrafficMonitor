@@ -4,7 +4,7 @@
 
 > This repository is a fork of [zhongyang219/TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor), dedicated to fixing the issue where enabling **"Show Taskbar Window"** on **Windows 11 (especially Build 26100 / 26200 / 26300 and newer)** causes the TrafficMonitor widget to **overlap other taskbar buttons**. The original project README is preserved in full below.
 
-[![GitHub release](https://img.shields.io/github/v/release/decode-bit/TrafficMonitor?label=Fix%20Release&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/releases/tag/v1.86-avoid)
+[![GitHub release](https://img.shields.io/github/v/release/decode-bit/TrafficMonitor?label=Fix%20Release&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/releases/latest)
 [![Build Avoid](https://img.shields.io/github/actions/workflow/status/decode-bit/TrafficMonitor/build-avoid.yml?branch=master&label=Cloud%20Build&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/actions/workflows/build-avoid.yml)
 
 ## Preview (Real Screenshots)
@@ -38,10 +38,12 @@ Tested on Windows 11 Build 26300.9974 at 3840×2160 (200% DPI scaling).
 
 Download from **this fork's dedicated release** (do **not** use the official release links further down—those do not contain this fix):
 
-👉 **https://github.com/decode-bit/TrafficMonitor/releases/tag/v1.86-avoid**
+👉 **Latest release page (always points to the newest build)**: https://github.com/decode-bit/TrafficMonitor/releases/latest
+(For older versions, pick any from https://github.com/decode-bit/TrafficMonitor/releases)
 
-- **Standard x64 (with temperature monitoring)**: [`TrafficMonitor-V1.86-Avoid-Standard-x64.zip`](https://github.com/decode-bit/TrafficMonitor/releases/download/v1.86-avoid/TrafficMonitor-V1.86-Avoid-Standard-x64.zip) (requires administrator privileges)
-- **Lite x64 (without temperature monitoring)**: [`TrafficMonitor-V1.86-Avoid-Lite-x64.zip`](https://github.com/decode-bit/TrafficMonitor/releases/download/v1.86-avoid/TrafficMonitor-V1.86-Avoid-Lite-x64.zip)
+On the latest release page, choose from the Assets section below:
+- **Standard x64 (with temperature monitoring)**: download the archive ending with `-Standard-x64.zip` (requires administrator privileges)
+- **Lite x64 (without temperature monitoring)**: download the archive ending with `-Lite-x64.zip`
 
 ### Steps
 

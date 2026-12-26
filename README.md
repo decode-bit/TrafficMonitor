@@ -4,7 +4,7 @@
 
 > 本仓库 Fork 自原作者 [zhongyang219/TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor)，专门修复 **Windows 11（特别是 Build 26100 / 26200 / 26300 及以上新版本）开启「显示任务栏窗口」后，与系统任务栏按钮重叠** 的问题。下方完整保留了原作者的项目介绍。
 
-[![GitHub release](https://img.shields.io/github/v/release/decode-bit/TrafficMonitor?label=%E4%BF%AE%E5%A4%8D%E7%89%88%20Release&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/releases/tag/v1.86-avoid)
+[![GitHub release](https://img.shields.io/github/v/release/decode-bit/TrafficMonitor?label=%E4%BF%AE%E5%A4%8D%E7%89%88%20Release&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/releases/latest)
 [![Build Avoid](https://img.shields.io/github/actions/workflow/status/decode-bit/TrafficMonitor/build-avoid.yml?branch=master&label=%E4%BA%91%E7%AB%AF%E7%BC%96%E8%AF%91&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/actions/workflows/build-avoid.yml)
 
 ## 效果预览（实机实拍，非拼接图）
@@ -42,10 +42,12 @@
 
 前往本 Fork 的专属 Release 页面下载（**请勿下载上方原版链接中的官方包**，原版包不含此修复）：
 
-👉 **https://github.com/decode-bit/TrafficMonitor/releases/tag/v1.86-avoid**
+👉 **最新版本下载页（始终指向最新自动构建）**：https://github.com/decode-bit/TrafficMonitor/releases/latest
+（如需历史版本，可在 https://github.com/decode-bit/TrafficMonitor/releases 列表中任选）
 
-- **Standard x64（标准版，支持温度监控）**：[`TrafficMonitor-V1.86-Avoid-Standard-x64.zip`](https://github.com/decode-bit/TrafficMonitor/releases/download/v1.86-avoid/TrafficMonitor-V1.86-Avoid-Standard-x64.zip)（需要管理员权限运行）
-- **Lite x64（Lite 版，无温度监控）**：[`TrafficMonitor-V1.86-Avoid-Lite-x64.zip`](https://github.com/decode-bit/TrafficMonitor/releases/download/v1.86-avoid/TrafficMonitor-V1.86-Avoid-Lite-x64.zip)
+进入最新版本页面后，在下方 Assets 附件区按需选择：
+- **Standard x64（标准版，支持温度监控）**：下载以 `-Standard-x64.zip` 结尾的压缩包（需要管理员权限运行）
+- **Lite x64（Lite 版，无温度监控）**：下载以 `-Lite-x64.zip` 结尾的压缩包
 
 ### 安装步骤
 
@@ -102,7 +104,7 @@ win11_slot_reserve = 0
 
 - 欢迎通过本仓库的 [Issues](https://github.com/decode-bit/TrafficMonitor/issues) 反馈问题或提交 PR。
 - 作者 `zhongyang219` 及其贡献者拥有原版代码的全部版权与荣誉。「Win11 任务栏识别兜底」与「Direct2D 自定义字体解析修复」均为独立、通用的显示层 bug 修复（改动范围小、不依赖外部组件）；「任务栏槽位预留」因涉及 explorer 内 XAML 排布调整，以独立 Fork 形式维护，供社区自由使用与参考。所有改动仅发布于本 Fork，不向原作者提交 PR 或 Issue。
-- 云端自动编译：推送到 `master` 后，GitHub Actions 工作流 [`.github/workflows/build-avoid.yml`](.github/workflows/build-avoid.yml) 会自动编译槽位 DLL、Standard x64 与 Lite x64，并自动更新 `v1.86-avoid` Release 页面。
+- 云端自动编译与版本化发版：推送到 `master`（涉及代码或构建脚本改动）后，GitHub Actions 工作流 [`.github/workflows/build-avoid.yml`](.github/workflows/build-avoid.yml) 会自动编译槽位 DLL、Standard x64 与 Lite x64，并自动递增版本号（`v1.86.1-avoid`、`v1.86.2-avoid`……）**新建独立的 Git tag 与 GitHub Release**（tag 精确指向本次源码提交，压缩包文件名附带版本号，历史版本与安装包永久保留、绝不覆盖）。仅修改 README 等文档不会触发发版。
 
 ---
 

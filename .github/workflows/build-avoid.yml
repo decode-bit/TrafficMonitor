@@ -13,7 +13,40 @@ on:
 permissions:
   contents: write
 
+# Serialize runs so auto-incremented release tags can never collide on rapid pushes.
+concurrency:
+  group: build-avoid-release
+  cancel-in-progress: false
+
 jobs:
+  prepare_version:
+    name: Resolve Next Version Tag
+    runs-on: windows-2022
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Compute next v1.86.N-avoid tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $raw = gh api "repos/$env:GITHUB_REPOSITORY/tags?per_page=100" --paginate --jq ".[].name" 2>$null
+          $tags = @($raw | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() })
+          $maxN = 0
+          foreach ($t in $tags) {
+            if ($t -match '^v1\.86\.(\d+)-avoid$') {
+              $n = [int]$Matches[1]
+              if ($n -gt $maxN) { $maxN = $n }
+            }
+          }
+          $next = $maxN + 1
+          $tag = "v1.86.$next-avoid"
+          while ($tags -contains $tag) {
+            $next++
+            $tag = "v1.86.$next-avoid"
+          }
+          Write-Output "Resolved next release tag: $tag (existing v1.86.x-avoid tags: $($tags.Count))"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
   build_slot:
     name: Build TMTaskbarReserve Slot DLL
     runs-on: windows-2022
@@ -64,7 +97,9 @@ jobs:
   build_standard:
     name: Build Standard x64 (with temperature support)
     runs-on: windows-2022
-    needs: [ build_slot ]
+    needs: [ build_slot, prepare_version ]
+    env:
+      RELEASE_TAG: ${{ needs.prepare_version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -106,21 +141,24 @@ jobs:
           if (Test-Path "$outDir\OpenHardwareMonitorApi.dll") { Copy-Item "$outDir\OpenHardwareMonitorApi.dll" $pkg }
           if (Test-Path "$outDir\LibreHardwareMonitorLib.dll") { Copy-Item "$outDir\LibreHardwareMonitorLib.dll" $pkg }
           Copy-Item "TrafficMonitor\language" $pkg -Recurse -Force
-          Compress-Archive -Path "$pkg\*" -DestinationPath "TrafficMonitor-V1.86-Avoid-Standard-x64.zip" -Force
-          Get-Item "TrafficMonitor-V1.86-Avoid-Standard-x64.zip" | Format-List Name, Length
+          $zipFile = "TrafficMonitor-$env:RELEASE_TAG-Standard-x64.zip"
+          Compress-Archive -Path "$pkg\*" -DestinationPath $zipFile -Force
+          Get-Item $zipFile | Format-List Name, Length
 
       - name: Upload Standard Artifact
         uses: actions/upload-artifact@v4
         with:
           name: TrafficMonitor-Standard-x64
-          path: TrafficMonitor-V1.86-Avoid-Standard-x64.zip
+          path: TrafficMonitor-*-Standard-x64.zip
           retention-days: 30
 
   build_lite:
     name: Build Lite x64
     runs-on: windows-2022
     if: github.ref == 'refs/heads/master'
-    needs: [ build_slot ]
+    needs: [ build_slot, prepare_version ]
+    env:
+      RELEASE_TAG: ${{ needs.prepare_version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
 
@@ -154,21 +192,24 @@ jobs:
           Copy-Item "slot_dll\TMTaskbarReserve.dll" $pkg
           Get-ChildItem "$outDir\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $pkg
           Copy-Item "TrafficMonitor\language" $pkg -Recurse -Force
-          Compress-Archive -Path "$pkg\*" -DestinationPath "TrafficMonitor-V1.86-Avoid-Lite-x64.zip" -Force
-          Get-Item "TrafficMonitor-V1.86-Avoid-Lite-x64.zip" | Format-List Name, Length
+          $zipFile = "TrafficMonitor-$env:RELEASE_TAG-Lite-x64.zip"
+          Compress-Archive -Path "$pkg\*" -DestinationPath $zipFile -Force
+          Get-Item $zipFile | Format-List Name, Length
 
       - name: Upload Lite Artifact
         uses: actions/upload-artifact@v4
         with:
           name: TrafficMonitor-Lite-x64
-          path: TrafficMonitor-V1.86-Avoid-Lite-x64.zip
+          path: TrafficMonitor-*-Lite-x64.zip
           retention-days: 30
 
   publish_release:
     name: Publish Release Assets
     runs-on: windows-2022
-    if: ${{ always() && github.ref == 'refs/heads/master' && (needs.build_standard.result == 'success' || needs.build_lite.result == 'success') }}
-    needs: [ build_standard, build_lite ]
+    if: ${{ always() && github.ref == 'refs/heads/master' && needs.prepare_version.result == 'success' && (needs.build_standard.result == 'success' || needs.build_lite.result == 'success') }}
+    needs: [ prepare_version, build_standard, build_lite ]
+    env:
+      RELEASE_TAG: ${{ needs.prepare_version.outputs.tag }}
     steps:
       - name: Download Standard Artifact
         if: ${{ needs.build_standard.result == 'success' }}
@@ -184,13 +225,16 @@ jobs:
           name: TrafficMonitor-Lite-x64
           path: dist
 
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release (new tag per run)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare_version.outputs.tag }}
         run: |
-          $tag = "v1.86-avoid"
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) { Write-Error "RELEASE_TAG is empty"; exit 1 }
+          $title = ($tag -replace "^v", "V") + " Win11 任务栏原生固定槽位版（完整显示·零重叠·背景完好）"
                     $notes = @"
           TrafficMonitor V1.86 Fork（Windows 11 任务栏原生固定槽位版：完整显示、零重叠、背景完好）
 
@@ -222,16 +266,13 @@ jobs:
           - 在 Windows 11 任务栏设置中打开「显示任务栏窗口」即可看到效果（需确保任务栏窗口位于右侧靠近通知区，这是原版默认位置）。
           - 源码基线：zhongyang219/TrafficMonitor 官方原版（commit 930f175），仅新增原生槽位预留模块并修复任务栏 Direct2D 自定义字体解析兼容问题，其余原版显示与避让代码保持不变。
           "@
-          $existing = $null
-          try { $existing = gh release view $tag --json tagName 2>$null } catch {}
-          if (-not $existing) {
-            gh release create $tag --target $env:GITHUB_SHA --title "V1.86 Win11 任务栏原生固定槽位版（完整显示·零重叠·背景完好）" --notes $notes --latest=false
-          } else {
-            gh release edit $tag --title "V1.86 Win11 任务栏原生固定槽位版（完整显示·零重叠·背景完好）" --notes $notes --target $env:GITHUB_SHA
-          }
+          # Always create a brand-new tag + Release. Never edit or clobber an older release.
+          gh release create $tag --target $env:GITHUB_SHA --title $title --notes $notes --latest
+          if ($LASTEXITCODE -ne 0) { Write-Error "gh release create failed for $tag"; exit 1 }
           $zips = Get-ChildItem "dist\*.zip"
           foreach ($z in $zips) {
-            gh release upload $tag $z.FullName --clobber
+            gh release upload $tag $z.FullName
+            if ($LASTEXITCODE -ne 0) { Write-Error "gh release upload failed for $($z.Name)"; exit 1 }
             Write-Output ("Uploaded: " + $z.Name)
           }
-          gh release view $tag --json assets,url
+          gh release view $tag --json tagName,targetCommitish,assets,url
