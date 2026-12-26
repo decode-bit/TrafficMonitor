@@ -135,6 +135,10 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
     auto dpiOnTaskbar = [taskbarDpi](int px) -> int { return ::MulDiv(px, static_cast<int>(taskbarDpi), 96); };
 
     bool onLeftMode = theApp.m_taskbar_data.tbar_wnd_on_left && CWindowsSettingHelper::IsTaskbarCenterAlign();
+    int minRelLeft = CWindowsSettingHelper::IsTaskbarWidgetsBtnShown()
+        ? (2 + dpiOnTaskbar(theApp.m_taskbar_data.taskbar_left_space_win11))
+        : 2;
+    int anchorScreenLeft = m_rcTaskbar.left + minRelLeft + dpiOnTaskbar(theApp.m_taskbar_data.window_offset_left);
 
     // 先用【屏幕绝对坐标】计算目标位置，再按实时父子关系换算成 MoveWindow 所需的参数。
     // 这样彻底杜绝把屏幕绝对坐标与相对父窗口坐标混用（例如主副屏左上角偏移不为 0 时的错位）。
@@ -167,13 +171,13 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
     }
     else
     {
-        int relLeft = 0;
-        if (theApp.m_taskbar_data.tbar_wnd_snap)
+        int relLeft = minRelLeft;
+        if (theApp.m_taskbar_data.tbar_wnd_snap && m_rcStart.Width() > 0)
+        {
             relLeft = m_rcStart.left - m_window_width - 2;
-        else if (CWindowsSettingHelper::IsTaskbarWidgetsBtnShown())
-            relLeft = 2 + dpiOnTaskbar(theApp.m_taskbar_data.taskbar_left_space_win11);
-        else
-            relLeft = 2;
+            if (relLeft < minRelLeft)
+                relLeft = minRelLeft;
+        }
         screenLeft = m_rcTaskbar.left + relLeft + dpiOnTaskbar(theApp.m_taskbar_data.window_offset_left);
     }
 
@@ -226,7 +230,9 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
     // win11_slot_reserve 已接入项目原生 LoadConfig / SaveConfig（theApp.m_config_path，兼容便携模式与 AppData 模式）。
     // onLeftMode（TM 停靠在任务栏左侧）同样走预留模块，由模块内部的左对齐分支计算保护红线。
     bool slotReserveEnable = theApp.m_cfg_data.win11_slot_reserve;
-    m_slotReserve.Sync(slotReserveEnable, m_hWnd, m_hTaskbar, onLeftMode);
+    // 左侧贴靠「开始」图标时，改为向模块上报与开始按钮无关的固定左锚点，切断 TM 追随 Start 导致的正反馈振荡
+    bool useAnchorSlot = onLeftMode && theApp.m_taskbar_data.tbar_wnd_snap;
+    m_slotReserve.Sync(slotReserveEnable, m_hWnd, m_hTaskbar, onLeftMode, useAnchorSlot, anchorScreenLeft);
 }
 
 void CWin11TaskbarDlg::InitTaskbarWnd()

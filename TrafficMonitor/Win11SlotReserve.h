@@ -15,7 +15,8 @@ public:
     ~CWin11SlotReserve();
 
     // 每次任务栏位置调整周期调用（UI 线程安全，不阻塞）
-    void Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bool tmOnLeft = false);
+    // useOverrideLeft=true 时改为上报固定锚点左边缘 overrideLeftPx（防止左侧贴靠图标模式下 TM 与开始按钮正反馈振荡）
+    void Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bool tmOnLeft = false, bool useOverrideLeft = false, int overrideLeftPx = 0);
 
     // 主动关闭预留并等待模块还原（幂等，可多次调用）
     void Release();

@@ -228,7 +228,7 @@ bool CWin11SlotReserve::CheckDllAliveAndMaybeInject(DWORD trayPid)
     return false;
 }
 
-void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bool tmOnLeft)
+void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bool tmOnLeft, bool useOverrideLeft, int overrideLeftPx)
 {
     if (!enable || !hwndTmWnd || !::IsWindow(hwndTmWnd) || !hTaskbarShell)
     {
@@ -268,8 +268,19 @@ void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bo
 
     if (tmInsideTray)
     {
+        int slotLeftToReport = rcWnd.left;
+        if (useOverrideLeft)
+        {
+            int maxLeft = (rcTray.right - w > rcTray.left) ? (rcTray.right - w) : rcTray.left;
+            if (overrideLeftPx < rcTray.left)
+                slotLeftToReport = rcTray.left;
+            else if (overrideLeftPx > maxLeft)
+                slotLeftToReport = maxLeft;
+            else
+                slotLeftToReport = overrideLeftPx;
+        }
         InterlockedExchange(&sh->reserveWidthPx, static_cast<LONG>(w));
-        InterlockedExchange(&sh->tmLeftPx, static_cast<LONG>(rcWnd.left));
+        InterlockedExchange(&sh->tmLeftPx, static_cast<LONG>(slotLeftToReport));
         InterlockedExchange(&sh->tmTopPx, static_cast<LONG>(rcWnd.top));
         InterlockedExchange(&sh->taskbarHwndLo, static_cast<LONG>(reinterpret_cast<ULONG_PTR>(hTaskbarShell) & 0xFFFFFFFFull));
         InterlockedExchange(&sh->taskbarHwndHi, static_cast<LONG>((reinterpret_cast<ULONG_PTR>(hTaskbarShell) >> 32) & 0xFFFFFFFFull));
