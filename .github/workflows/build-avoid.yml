@@ -5,7 +5,6 @@ on:
   push:
     branches: [ master ]
     paths:
-      - '.github/workflows/build-avoid.yml'
       - 'TrafficMonitor/**'
       - 'TMTaskbarReserve/**'
       - 'OpenHardwareMonitorApi/**'
@@ -24,6 +23,7 @@ jobs:
     runs-on: windows-2022
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
+      prev_tag: ${{ steps.ver.outputs.prev_tag }}
     steps:
       - name: Compute next v1.86.N-avoid tag
         id: ver
@@ -40,14 +40,21 @@ jobs:
               if ($n -gt $maxN) { $maxN = $n }
             }
           }
+          $prevTag = ""
+          if ($maxN -gt 0) {
+            $prevTag = "v1.86.$maxN-avoid"
+          } elseif ($tags -contains "v1.86-avoid") {
+            $prevTag = "v1.86-avoid"
+          }
           $next = $maxN + 1
           $tag = "v1.86.$next-avoid"
           while ($tags -contains $tag) {
             $next++
             $tag = "v1.86.$next-avoid"
           }
-          Write-Output "Resolved next release tag: $tag (existing v1.86.x-avoid tags: $($tags.Count))"
+          Write-Output "Resolved next release tag: $tag (prev: $prevTag, existing v1.86.x-avoid tags: $($tags.Count))"
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
   build_slot:
     name: Build TMTaskbarReserve Slot DLL
@@ -233,44 +240,79 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.prepare_version.outputs.tag }}
+          PREV_TAG: ${{ needs.prepare_version.outputs.prev_tag }}
         run: |
           $tag = $env:RELEASE_TAG
+          $prevTag = $env:PREV_TAG
           if (-not $tag) { Write-Error "RELEASE_TAG is empty"; exit 1 }
-          $title = ($tag -replace "^v", "V") + " Win11 任务栏原生固定槽位版（完整显示·零重叠·背景完好）"
-                    $notes = @"
-          TrafficMonitor V1.86 Fork（Windows 11 任务栏原生固定槽位版：完整显示、零重叠、背景完好）
+          $title = ($tag -replace "^v", "V") + " (Win11 任务栏原生槽位预留版)"
 
-          本方案专门解决原版「显示任务栏窗口」后压在其他任务栏按钮上的问题，同时保留任务栏全部原生观感：
+          $commits = @()
+          if ($prevTag) {
+            try {
+              $cmpRaw = gh api "repos/$env:GH_REPO/compare/$prevTag...$env:GITHUB_SHA" 2>$null
+              if ($LASTEXITCODE -eq 0 -and $cmpRaw) {
+                $cmp = $cmpRaw | ConvertFrom-Json
+                if ($cmp.commits) { $commits = @($cmp.commits) }
+              }
+            } catch {}
+          }
+          if ($commits.Count -eq 0) {
+            try {
+              $singleRaw = gh api "repos/$env:GH_REPO/commits/$env:GITHUB_SHA" 2>$null
+              if ($LASTEXITCODE -eq 0 -and $singleRaw) {
+                $commits = @($singleRaw | ConvertFrom-Json)
+              }
+            } catch {}
+          }
 
-          1. TrafficMonitor 完整显示：保持你配置的完整内容和宽度（如默认两行四项约 423px），不精简、不隐藏，也不修改 Windows 的「任务栏按钮合并」设置。
-          2. 与其他任务栏按钮零重叠：由随包模块 TMTaskbarReserve.dll 在按钮排布源头留出紧贴系统托盘左侧的固定槽位，TrafficMonitor 仍按原版紧贴通知区左侧摆放，稳稳待在自己的专属区域内。
-          3. 任务栏磨砂背景完整无断层：不裁剪外层任务栏容器宽度，只调整内部按钮列表容器的排布上限，全宽磨砂背景连续一体。
-          4. 未占满时对按钮零干预、完全原生（实测每个按钮 ΔX=0、ΔW=0）：默认保持「纯原生居中态」，按钮容器 TaskbarFrameRepeater 的 Margin 与 MaxWidth 均保持 ClearValue（不写任何约束），不改按钮对齐、不改单个按钮 MaxWidth。只要按钮右边缘未逼近保护红线（距 TM 左侧 12px），开始徽标与应用按钮就保持原生正中心居中、原生全词宽度，位置与「完全退出 TM」时逐像素一致，TM 就像一个普通常驻按钮一样不破坏系统细节。
-          5. 逼近红线才切单边预留、左边界放开到 x=0、关窗一次性恢复不蠕动：当按钮右边缘逼近保护红线时，才切入「单边 Margin 预留态」（只加 Margin.Right，左停靠时只加 Margin.Left，MaxWidth 始终放开）。此时容器左边界不再被焊死：重度拥挤触发原生紧凑后，开始按钮直接贴到屏幕最左 x=0、按钮铺满到保护红线内边界（比旧对称 MaxWidth 多出约 273px 横向可用空间，不再因左墙挡路提前截字），右侧绝不碰 TM。切回纯原生态设有 90 DIP 大迟滞回差并确认退出紧凑态，杜绝临界点振荡；所有动画由 Windows 原生一次性完成，无蠕动无弹跳。无 TM 的副屏在按钮未逼近时钟前同样保持零干预纯原生。
-          6. 切「背景透明」不复发重叠、退出彻底还原：采用「输入变化即时投递 + LayoutUpdated 事件驱动（60ms 合并去抖）+ 1 秒低频兜底自检」三重触发，位置只按实时 TM 槽位与托盘几何计算，不依赖易漂移的旧基线，切换「背景透明」销毁重建任务栏后自动幂等恢复正确状态、绝不再次重叠。关闭「显示任务栏窗口」、退出程序或被强制结束（约 2 秒内），先在 UI 线程注销事件再对两块屏全部 ClearValue 还原为纯原生设置，模块不写任何临时诊断文件。
-          7. 可选配置开关（已接入原生配置读写）：默认开启。win11_slot_reserve 现由程序原生 LoadConfig/SaveConfig 读写（支持 true/false 或 1/0），兼容便携模式（exe 同目录 config.ini）与 AppData 模式。如需恢复完全原版摆放，请先退出 TM，再在对应 config.ini 的 [config] 段设置 win11_slot_reserve = false 后重新启动。
-             【覆盖升级提示】若此前运行过本 Fork 并启用了槽位预留，TMTaskbarReserve.dll 会被 explorer.exe 常驻锁定（不支持运行中自卸载）：请先退出 TM 并在任务管理器中「重新启动」Windows 资源管理器（或将旧 DLL 改名移走后再拷入），再覆盖复制新版 TrafficMonitor.exe 与 TMTaskbarReserve.dll，以免文件占用导致 DLL 未真正更新。
-          8. 修复 Direct2D 下自定义字体失效（静默回退微软雅黑）：修复原版切换到 Direct2D 渲染后，名称带字重后缀的自定义字体（如 `OPPO Sans 4.0 Medium`、`OPPO Sans 4.0 SemiBold` 及其他可变字体 Medium/Light 等实例）因被直接当作 DirectWrite 家族名而找不到、静默回退成默认微软雅黑的问题。现在先校验是否为有效家族名，不是则通过系统官方 GDI 互操作接口（`IDWriteGdiInterop::CreateFontFromLOGFONT`）解析出真实家族名与字重再创建字体格式，使 Direct2D 的字形与粗细同 GDI 一致；普通字体行为不变，切「背景透明」或 GDI/D2D 重建窗口后同样有效，且不新增任何依赖。
+          $nonMerge = @($commits | Where-Object { -not $_.parents -or $_.parents.Count -le 1 })
+          if ($nonMerge.Count -gt 0) { $commits = $nonMerge }
+          [array]::Reverse($commits)
 
-          9. 底层架构与安全加固（本次重构）：
-             - 去除 CreateRemoteThread 远程线程注入：改由主程序外部直接调用系统 InitializeXamlDiagnosticsEx 加载 TAP DLL，走 Windows 原生 XAML 诊断通道。
-             - 兼容 UAC 提权（修复 Standard 版以管理员身份运行后预留失效）：共享内存带兼容 Medium IL 的安全描述符，Medium IL 的 explorer 与提权后的 High IL 主程序可正常通信。
-             - 稳态性能与内存安全：去除稳态 SnapshotRowItems 遍历，改为常驻消息窗口 PostMessage 异步派发 + shared_ptr 保活参数，消除跨线程超时 UAF 隐患。
-             - 补充左侧停靠保护分支（task_bar_wnd_on_left 开启且 TM 在左侧时生效），并统一全部间距常数为 DIP 按 DPI 缩放。
-             - 代码审计五项修复：① 修复拥挤态退出/关闭任务栏窗口时 RestoreTask 因 std::move 后判空失误导致 Margin 与 LayoutUpdated 事件未清除的确定性 Bug（改为判共享指针本体，并加 restoreInFlight 原子防重与 Settle 结算后才置 dllStatus=3）。
-             - 消除 UI 线程 UIA 重入隐患：按钮左右边界改在 worker 线程通过 UIA 采集到原子缓存，UI 线程 Apply 只读缓存数值，不再在 Explorer 任务栏 UI 线程调用进程内 UIA。
-             - XAML 树重建与退出防漏：frameDead 改由 FrameResetTask 在 UI 线程先注销旧事件并复位 eventHookActive 再重定位；拥挤退出与心跳超时均可靠 ClearValue 还原（实机验证 1.3 秒内还原并连续稳定零抖动）。
-             - 边界与权限收紧：非紧凑退出判定适配窄屏/左对齐（阈值 60 DIP），副屏系统托盘兜底宽独立为 120 DIP（主屏保持 469 DIP）；共享内存 SDDL 普通用户 SID 收紧为 AU（Authenticated Users）。
-             - 冷启动句柄解析修复：重启 explorer 后首次加载时，改为仅在 TAP SetSite 原生 COM 调用上下文预解析视觉树根为 FrameworkElement 并缓存（及父容器），后续遍历缓存对象树配合 TransformToVisual 几何坐标匹配主/副屏 TaskbarFrame；彻底解决跨线程/窗口钩子上下文调用 GetIInspectableFromHandle 恒报 0x80070490 导致的冷启动预留失效，且全程不再临时改写控件 Name。
-             - 四项深度审计修复：① 同分辨率双/多屏定位改用 AutomationPeer::GetBoundingRectangle 真实虚拟屏幕矩形匹配（附 DIP 缩放、主副屏托盘特征与 UIA AutomationId 重合度兜底及已绑定帧互斥），修复 TransformToVisual(nullptr) 局部原点误绑同一屏的问题；② 共享内存升级至 v6 并新增 rootRefreshReq/rootRefreshAck 握手，热插拔显示器或 XAML 根重建（frameDead / !IsLoaded）后可再次触发 IXDE 在 SetSite 中刷新 g_cachedRoots；③ Worker 改为事件驱动（LayoutUpdated 仅置 layoutDirty 并唤醒 worker 先查 UIA 再投递 ApplyTask，空闲零高频 UIA 扫描且消除旧边界滞后）；④ 左停靠模式（mode==1）直接维持稳定单边 Margin.Left 消除 0 ↔ ~370 DIP 阶跃跳变与覆盖 TM，并把 StartButton / SearchButton / TaskViewButton 纳入按钮边界保护（右保护态退出增加原生居中预测防乒乓）。
+          $lines = New-Object System.Collections.Generic.List[string]
+          if ($prevTag) {
+            $lines.Add(('## 更新日志（较 `{0}`）' -f $prevTag))
+          } else {
+            $lines.Add('## 更新日志')
+          }
+          $lines.Add('')
 
-          使用说明：
-          - Standard 版含温度监控接口（推荐），Lite 版不含温度接口。请务必整包解压，保证 TMTaskbarReserve.dll 与 TrafficMonitor.exe 在同一目录！
-          - 在 Windows 11 任务栏设置中打开「显示任务栏窗口」即可看到效果（需确保任务栏窗口位于右侧靠近通知区，这是原版默认位置）。
-          - 源码基线：zhongyang219/TrafficMonitor 官方原版（commit 930f175），仅新增原生槽位预留模块并修复任务栏 Direct2D 自定义字体解析兼容问题，其余原版显示与避让代码保持不变。
-          "@
+          if ($commits.Count -gt 0) {
+            foreach ($c in $commits) {
+              $sha7 = if ($c.sha) { $c.sha.Substring(0, [Math]::Min(7, $c.sha.Length)) } else { '' }
+              $msg = if ($c.commit -and $c.commit.message) { [string]$c.commit.message } else { '' }
+              $msgLines = $msg -split "`r?`n"
+              $subject = if ($msgLines.Count -gt 0) { $msgLines[0].Trim() } else { '(no message)' }
+              $lines.Add(('- {0} (`{1}`)' -f $subject, $sha7))
+              for ($i = 1; $i -lt $msgLines.Count; $i++) {
+                $bodyLine = $msgLines[$i].Trim()
+                if (-not $bodyLine) { continue }
+                $bodyLine = $bodyLine -replace '^[-*]\s+', ''
+                $lines.Add(('  - {0}' -f $bodyLine))
+              }
+            }
+          } else {
+            $lines.Add(('- 例行构建发布 (`{0}`)' -f $env:GITHUB_SHA.Substring(0, 7)))
+          }
+
+          if ($prevTag) {
+            $lines.Add('')
+            $lines.Add(('**完整变更对比**：https://github.com/{0}/compare/{1}...{2}' -f $env:GH_REPO, $prevTag, $tag))
+          }
+
+          $lines.Add('')
+          $lines.Add('### 下载与升级提示')
+          $lines.Add('- **Standard 版**含温度监控接口（推荐）；**Lite 版**不含温度接口。请整包解压并确保 `TMTaskbarReserve.dll` 与 `TrafficMonitor.exe` 同目录。')
+          $lines.Add('- **覆盖升级**：先退出 TM 并重启 `explorer.exe`（避免旧版 `TMTaskbarReserve.dll` 被占用锁定），再覆盖新版文件。')
+          $lines.Add(('- 功能说明与配置选项（含 `win11_slot_reserve` 开关）请见 [README](https://github.com/{0}#readme)。' -f $env:GH_REPO))
+
+          $notesFile = "release_notes.md"
+          $notesText = ($lines -join "`n") + "`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) $notesFile), $notesText, (New-Object System.Text.UTF8Encoding($false)))
+
           # Always create a brand-new tag + Release. Never edit or clobber an older release.
-          gh release create $tag --target $env:GITHUB_SHA --title $title --notes $notes --latest
+          gh release create $tag --target $env:GITHUB_SHA --title $title --notes-file $notesFile --latest
           if ($LASTEXITCODE -ne 0) { Write-Error "gh release create failed for $tag"; exit 1 }
           $zips = Get-ChildItem "dist\*.zip"
           foreach ($z in $zips) {
