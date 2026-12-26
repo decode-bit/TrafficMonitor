@@ -32,22 +32,32 @@ static BOOL CALLBACK MonitorEnumProc(HMONITOR hMonitor, HDC hdcMonitor, LPRECT l
     return TRUE;
 }
 
-// 枚举窗口的回调函数
-static BOOL CALLBACK EnumWindowsProc(HWND hwnd, LPARAM lParam)
+// 通过 FindWindowExW 跨 Z 序 band 遍历副屏任务栏，避免 Win11 打开副屏开始菜单时 EnumWindows 暂时漏掉被提层窗口
+static void CollectSecondaryTaskbars(std::vector<TaskbarInfo>& out)
 {
-    TCHAR className[256];
-    GetClassName(hwnd, className, 256);
-
-    // 检查是否是副显示器的任务栏
-    if (_tcscmp(className, _T("Shell_SecondaryTrayWnd")) == 0)
+    out.clear();
+    HWND hCur = nullptr;
+    for (int i = 0; i < 32; ++i)
     {
+        hCur = ::FindWindowExW(nullptr, hCur, L"Shell_SecondaryTrayWnd", nullptr);
+        if (!hCur)
+            break;
+        bool dup = false;
+        for (const auto& existing : out)
+        {
+            if (existing.hwnd == hCur)
+            {
+                dup = true;
+                break;
+            }
+        }
+        if (dup)
+            break;
         TaskbarInfo info;
-        info.hwnd = hwnd;
-        GetWindowRect(hwnd, &info.rect);
-        taskbars.push_back(info);
+        info.hwnd = hCur;
+        ::GetWindowRect(hCur, &info.rect);
+        out.push_back(info);
     }
-
-    return TRUE;
 }
 
 // 比较函数：按显示器的左上角坐标排序
@@ -88,8 +98,8 @@ void CTaskbarHelper::GetAllSecondaryDisplayTaskbar(std::vector<HWND>& secondary_
     // 获取所有显示器信息
     EnumDisplayMonitors(NULL, NULL, MonitorEnumProc, 0);
 
-    // 获取所有任务栏句柄
-    EnumWindows(EnumWindowsProc, 0);
+    // 获取所有任务栏句柄（跨 Z 序 band）
+    CollectSecondaryTaskbars(taskbars);
 
     // 按显示器顺序对任务栏排序
     std::sort(taskbars.begin(), taskbars.end(), CompareTaskbarByMonitorOrder);
@@ -111,6 +121,6 @@ int CTaskbarHelper::GetDisplayNum()
 int CTaskbarHelper::GetSecondaryTaskbarNum()
 {
     taskbars.clear();
-    EnumWindows(EnumWindowsProc, 0);
+    CollectSecondaryTaskbars(taskbars);
     return static_cast<int>(taskbars.size());
 }

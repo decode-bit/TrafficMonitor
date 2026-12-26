@@ -1540,32 +1540,25 @@ namespace {
         ULONGLONG lastRootRefreshReqTick = 0;
     };
 
-    struct EnumTrayCtx {
-        DWORD pid;
-        std::vector<HWND>* out;
-    };
-    static BOOL CALLBACK EnumSecondaryTrayProc(HWND h, LPARAM l) {
-        auto* ctx = reinterpret_cast<EnumTrayCtx*>(l);
-        if (!h || !IsWindowVisible(h)) return TRUE;
-        DWORD pid = 0;
-        GetWindowThreadProcessId(h, &pid);
-        if (pid != ctx->pid) return TRUE;
-        wchar_t cls[128] = {};
-        GetClassNameW(h, cls, 128);
-        if (wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
-            bool dup = false;
-            for (HWND e : *ctx->out) { if (e == h) { dup = true; break; } }
-            if (!dup) ctx->out->push_back(h);
-        }
-        return TRUE;
-    }
-
+    // 通过 FindWindowExW 跨 Z 序 band 遍历副屏任务栏，避免 Win11 打开副屏开始菜单时 EnumWindows 漏掉被提层的窗口
     static void CollectAllTrays(std::vector<HWND>& out) {
         out.clear();
         HWND hMain = FindWindowW(L"Shell_TrayWnd", nullptr);
         if (hMain && IsWindow(hMain)) out.push_back(hMain);
-        EnumTrayCtx ctx{ GetCurrentProcessId(), &out };
-        EnumWindows(EnumSecondaryTrayProc, reinterpret_cast<LPARAM>(&ctx));
+        DWORD selfPid = GetCurrentProcessId();
+        HWND hCur = nullptr;
+        for (int i = 0; i < 32; ++i) {
+            hCur = FindWindowExW(nullptr, hCur, L"Shell_SecondaryTrayWnd", nullptr);
+            if (!hCur) break;
+            bool dup = false;
+            for (HWND e : out) { if (e == hCur) { dup = true; break; } }
+            if (dup) break;
+            if (!IsWindowVisible(hCur)) continue;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hCur, &pid);
+            if (pid != selfPid) continue;
+            out.push_back(hCur);
+        }
     }
 
     static double QueryTraySystemLeftPx(HWND hTray) {
@@ -1685,6 +1678,16 @@ namespace {
                 auto& b = g_bars[i];
                 bool found = false;
                 for (HWND h : trays) { if (h == b->hTray) { found = true; break; } }
+                if (!found && b->hTray && IsWindow(b->hTray) && IsWindowVisible(b->hTray)) {
+                    DWORD pid = 0;
+                    GetWindowThreadProcessId(b->hTray, &pid);
+                    wchar_t cls[64] = {};
+                    if (pid == GetCurrentProcessId() && GetClassNameW(b->hTray, cls, 64) > 0 &&
+                        wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0) {
+                        trays.push_back(b->hTray);
+                        found = true;
+                    }
+                }
                 if (!found || !IsWindow(b->hTray)) {
                     // 任务栏窗口消失前若曾写过预留属性，尽力投递一次恢复（原 XAML 对象若仍存活则被 ClearValue）
                     DispatchRestore(b);

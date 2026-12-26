@@ -1988,6 +1988,20 @@ void CTrafficMonitorDlg::OnTimer(UINT_PTR nIDEvent)
         {
             static int last_taskbar_num = 0;
             int taskbar_num = CTaskbarHelper::GetSecondaryTaskbarNum();
+            // 防御：Win11 打开副屏开始菜单时，副屏任务栏窗口会被临时提层至更高 Z 序 band，
+            // 若枚举结果一时为 0 但当前挂载的副屏任务栏句柄依然有效且可见，则不要误判为显示器断开
+            if (taskbar_num == 0 && IsTaskbarWndValid())
+            {
+                HWND hCurTray = ::GetAncestor(m_tBarDlg->GetSafeHwnd(), GA_PARENT);
+                if (hCurTray != nullptr && ::IsWindow(hCurTray) && ::IsWindowVisible(hCurTray))
+                {
+                    wchar_t cls[64] = {};
+                    if (::GetClassNameW(hCurTray, cls, 64) > 0 && wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0)
+                    {
+                        taskbar_num = (last_taskbar_num > 0) ? last_taskbar_num : 1;
+                    }
+                }
+            }
             //如果副显示器的任务栏数量发生变化，则重启任务栏窗口
             if (last_taskbar_num != taskbar_num)
             {
