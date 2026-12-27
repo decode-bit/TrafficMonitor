@@ -532,6 +532,9 @@
     <ClInclude Include="Win11SlotReserve.h">
       <Filter>源文件和头文件\TaskBarDlg</Filter>
     </ClInclude>
+    <ClInclude Include="Win11TooltipWnd.h">
+      <Filter>源文件和头文件\TaskBarDlg</Filter>
+    </ClInclude>
     <ClInclude Include="TaskbarHelper.h">
       <Filter>源文件和头文件\TaskBarDlg</Filter>
     </ClInclude>
@@ -814,6 +817,9 @@
       <Filter>源文件和头文件\TaskBarDlg</Filter>
     </ClCompile>
     <ClCompile Include="Win11SlotReserve.cpp">
+      <Filter>源文件和头文件\TaskBarDlg</Filter>
+    </ClCompile>
+    <ClCompile Include="Win11TooltipWnd.cpp">
       <Filter>源文件和头文件\TaskBarDlg</Filter>
     </ClCompile>
     <ClCompile Include="TaskbarHelper.cpp">

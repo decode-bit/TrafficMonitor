@@ -8,6 +8,7 @@
 #include "CommonData.h"
 #include "TaskbarItemOrderHelper.h"
 #include "SupportedRenderEnums.h"
+#include "Win11TooltipWnd.h"
 #include <list>
 
 // CTaskBarDlg 对话框
@@ -25,6 +26,8 @@ public:
     virtual ~CTaskBarDlg();
 
     CToolTipCtrl m_tool_tips;
+    CWin11TooltipWnd m_win11_tooltip;
+    bool m_mouse_tracking{ false };
 
     void ShowInfo(CDC* pDC); 	//将信息绘制到控件上
     void TryDrawStatusBar(IDrawCommon& drawer, const CRect& rect_bar, int usage_percent); //绘制CPU/内存状态条
@@ -222,6 +225,7 @@ public:
     virtual BOOL PreTranslateMessage(MSG* pMsg);
     //afx_msg void OnSetFont();
     afx_msg void OnMouseMove(UINT nFlags, CPoint point);
+    afx_msg void OnMouseLeave();
     afx_msg void OnLButtonDblClk(UINT nFlags, CPoint point);
     afx_msg void OnTimer(UINT_PTR nIDEvent);
     virtual BOOL OnCommand(WPARAM wParam, LPARAM lParam);
