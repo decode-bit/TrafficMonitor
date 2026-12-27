@@ -10,10 +10,8 @@
 //   1. 永远不修改 TaskbarFrameRepeater 的 HorizontalAlignment，永远不修改单个 Taskbar.TaskListButton 的 MaxWidth。
 //   2. 永远不修改外层 Taskbar.TaskbarFrame 及其背景容器（磨砂背景全宽连续无断层）。
 //   3. 双态排布策略（作用于按钮行容器 TaskbarFrameRepeater，不触碰任何单按钮宽度与对齐）：
-//      - 【左停靠 TM（B2+G1+S1）】：日常保持纯原生屏幕正中心（ΔX=0），仅在插件扩宽或窗口增多撞到「开始」按钮时，
-//        以 24 DIP（200% 缩放 48px）呼吸留白向右平滑推开；3 秒滑动窗口峰值防抽动，插件消失后 180ms 防抖立即归位；
-//        平移通过 TranslateTransform + CompositionTarget::Rendering VSync 逐帧（240ms CubicEaseOut + 10ms 定时器兜底）驱动。
-//        只要按钮群右边缘未逼近保护红线，其他按钮位置与宽度与退出 TM 完全一致（ΔX=0, ΔW=0）。
+//      - 【纯原生居中态（默认）】：rep 的 Margin、RenderTransform 与 MaxWidth 均保持 ClearValue（原生初始状态），
+//        左停靠 TM 如同恒定宽度的原生小组件：只要按钮群未逼近保护红线，其他按钮位置与宽度与退出 TM 完全一致（ΔX=0, ΔW=0）。
 //      - 【单边预留态（右边缘逼近红线时切入）】：只施加单边 Margin（右保护时仅 Margin.Right 内移，左保护时仅 Margin.Left 内移），
 //        MaxWidth 保持放开（ClearValue）；容器左边界保持 x=0 不被焊死：
 //          · 过渡区（未触发原生紧凑）：原生以略偏中的中心自然排布全词标签，右边界不越过保护红线；
@@ -76,12 +74,7 @@ namespace {
 
     // ---------------- 统一 DPI 缩放常数（全部以 DIP 为基准，像素值 = DIP * scale，scale = DPI / 96.0） ----------------
     constexpr double kGapDip = 6.0;               // 右保护/时钟安全间距（DIP）：200% 缩放 = 12px
-    constexpr double kLeftPushGapDip = 24.0;      // 左停靠推开「开始」按钮的呼吸留白（DIP）：200% 缩放 = 48px
-    constexpr double kLeftPeakQuickDropDip = 75.0;// 左停靠插件条目消失快放阈值（DIP）：200% 缩放 = 150px
-    constexpr ULONGLONG kLeftPeakHoldMs = 3000;   // 左停靠进程名波动峰值保持窗口（毫秒）
-    constexpr ULONGLONG kLeftQuickReleaseMs = 180;// 左停靠插件消失回落防抖（毫秒）
-    constexpr double kLeftShiftAnimMs = 240.0;    // 左停靠推开/归位缓动时长（毫秒，CubicEaseOut）
-    constexpr UINT_PTR kAnimFallbackTimerId = 0x544D01; // 逐帧动画看门狗定时器 ID
+    constexpr double kLeftGapDip = 8.0;           // 左停靠固定槽位与 TM 右缘的安全间距（DIP）：200% 缩放 = 16px
     constexpr double kSysTrayFallbackDip = 469.0;          // 主屏系统托盘区兜底宽（DIP）
     constexpr double kSecondaryTrayFallbackDip = 120.0;    // 副屏任务栏托盘/时钟兜底宽（DIP）：副屏托盘一般明显窄于主屏，避免兜底过大误压按钮
     constexpr double kNonCompactMinLeftDip = 20.0;         // 包含「开始」按钮时的退出紧凑确认下限（DIP）：紧凑态下开始按钮贴近容器左缘 ~0 DIP
@@ -192,9 +185,6 @@ namespace {
     static const wchar_t kAsyncWndClass[] = L"TMReserveAsyncMsgWnd_V4";
     static const UINT WM_TM_RUN_TASK = WM_APP + 0x4A7;
 
-    struct BarState;
-    static void OnAnimFallbackTimer(HWND hWnd);
-
     struct AsyncEntry {
         HWND hWnd = nullptr;
         ULONGLONG postTick = 0;
@@ -202,7 +192,6 @@ namespace {
     };
     static std::mutex g_asyncMtx;
     static std::map<ULONG_PTR, AsyncEntry> g_asyncTasks;
-    static std::map<HWND, std::weak_ptr<BarState>> g_msgWndBars;
     static std::atomic<ULONG_PTR> g_nextAsyncToken{1};
 
     static LRESULT CALLBACK AsyncWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -221,10 +210,6 @@ namespace {
             }
             return 0;
         }
-        if (msg == WM_TIMER && wParam == kAnimFallbackTimerId) {
-            OnAnimFallbackTimer(hWnd);
-            return 0;
-        }
         if (msg == WM_NCDESTROY) {
             {
                 std::lock_guard<std::mutex> lk(g_asyncMtx);
@@ -232,7 +217,6 @@ namespace {
                     if (it->second.hWnd == hWnd) it = g_asyncTasks.erase(it);
                     else ++it;
                 }
-                g_msgWndBars.erase(hWnd);
             }
             // 若该消息窗口被外部销毁且仍有任务没来得及执行，通知上层必要时重绑
             return DefWindowProcW(hWnd, msg, wParam, lParam);
@@ -541,25 +525,10 @@ namespace {
         // 仅由 UI 线程任务内读写（worker 绝不读写该字段）
         double lastAppliedMaxWDip = -1.0;           // 兼容保留字段
         bool useMarginReserve = false;              // 双态状态：false=纯原生居中态(ClearValue)，true=单边 Margin 预留态
-        bool leftCompactReserve = false;            // 左停靠模式是否已进入紧凑溢流态（带迟滞防乒乓）
         int lastAppliedMode = -1;                   // 上次施加的保护模式（0=右保护，1=左保护），切换时强制 ClearValue 防残留
         Thickness origMargin{0, 0, 0, 0};           // 首次 ClearValue 后的原生 Margin
         double lastAppliedMarginRightDip = -1.0;    // 单边预留态幂等缓存（-1 表示当前为纯原生 ClearValue）
         double lastAppliedMarginLeftDip = -1.0;
-        double lastAppliedTransXDip = 0.0;          // 左停靠非紧凑态水平平移目标缓存（DIP）
-        double animCurXDip = 0.0;                   // 当前逐帧动画插值位置（DIP）
-        double animFromXDip = 0.0;                  // 逐帧动画起点（DIP）
-        double animToXDip = 0.0;                    // 逐帧动画终点（DIP）
-        double animStartMs = 0.0;                   // 逐帧动画启动时间戳（QPC 毫秒）
-        double animLastStepMs = 0.0;                // 上次动画推进时间戳（QPC 毫秒）
-        bool animActive = false;                    // 逐帧动画是否正在进行
-        bool renderingHookActive = false;           // CompositionTarget::Rendering 订阅是否有效
-        winrt::event_token renderingToken{};        // CompositionTarget::Rendering 句柄
-        UINT_PTR fallbackTimerId = 0;               // 10ms 看门狗定时器 ID（非 0 表示已启动）
-        std::shared_ptr<Media::TranslateTransform> shiftTransform;
-        std::shared_ptr<Media::Transform> origRenderTransform;
-        bool wrappedInGroup = false;
-        bool usingSymMargin = false;                // 兜底：若 RenderTransform 不可用则使用对称 Margin(S,0,-S,0)
         std::shared_ptr<FrameworkElement> evRep;    // 仅 UI 线程读写的事件回调保活引用（worker 不碰）
         winrt::event_token layoutUpdatedToken{};    // LayoutUpdated 订阅句柄（UI 线程注册/注销）
         std::atomic<bool> eventHookActive{false};   // 事件订阅是否有效（跨线程只读检查）
@@ -583,12 +552,6 @@ namespace {
         double lastQueriedMinLeft = 0.0;                    // 仅 worker 读写：上次 UIA 查询到的应用按钮左/右边界（用于变化主动触发）
         double lastQueriedMaxRight = 0.0;
         bool hasQueriedBoundsOnce = false;                  // 仅 worker 读写
-        struct WidthSample {
-            ULONGLONG tick = 0;
-            LONG widthPx = 0;
-        };
-        std::vector<WidthSample> reqWidthWindow;            // 仅 worker 读写：左停靠 3 秒峰值防抽动滑动窗口
-        ULONGLONG quickReleaseDueTick = 0;                  // 仅 worker 读写：插件条目消失快速归位防抖截止时间戳
         RECT lastPostedTrayRect{};
         LONG lastPostedMode = -1;
         bool lastPostedIsTm = false;
@@ -1128,8 +1091,6 @@ namespace {
             bar->hasQueriedBoundsOnce = false;
             bar->lastBoundsQueryTick = 0;
             bar->settleDueTick = 0;
-            bar->reqWidthWindow.clear();
-            bar->quickReleaseDueTick = 0;
             bar->layoutDirty.store(false);
             return true;
         }
@@ -1252,180 +1213,6 @@ namespace {
 
     static void EnsureLayoutEventHook(const std::shared_ptr<BarState>& bar, const FrameworkElement& rep);
 
-    static double QueryNowMsPrecise() {
-        static LARGE_INTEGER s_freq = []() {
-            LARGE_INTEGER f{};
-            QueryPerformanceFrequency(&f);
-            return f;
-        }();
-        LARGE_INTEGER c{};
-        QueryPerformanceCounter(&c);
-        return (s_freq.QuadPart > 0) ? (static_cast<double>(c.QuadPart) * 1000.0 / static_cast<double>(s_freq.QuadPart)) : static_cast<double>(GetTickCount64());
-    }
-
-    static void StopShiftAnimationHooksOnUiThread(const std::shared_ptr<BarState>& bar) {
-        if (!bar) return;
-        bar->animActive = false;
-        if (bar->renderingHookActive) {
-            bar->renderingHookActive = false;
-            try {
-                if (bar->renderingToken.value != 0) {
-                    Media::CompositionTarget::Rendering(bar->renderingToken);
-                }
-            } catch (...) {}
-            bar->renderingToken = winrt::event_token{};
-        }
-        if (bar->fallbackTimerId != 0) {
-            HWND hMsg = reinterpret_cast<HWND>(bar->hMsgWndAtomic.load());
-            if (hMsg && IsWindow(hMsg)) {
-                KillTimer(hMsg, bar->fallbackTimerId);
-            }
-            bar->fallbackTimerId = 0;
-        }
-    }
-
-    static void StepShiftAnimationOnUiThread(const std::shared_ptr<BarState>& bar) {
-        if (!bar || !bar->animActive) return;
-        if (!bar->shiftTransform || !*(bar->shiftTransform)) {
-            StopShiftAnimationHooksOnUiThread(bar);
-            return;
-        }
-        double nowMs = QueryNowMsPrecise();
-        bar->animLastStepMs = nowMs;
-        double u = (nowMs - bar->animStartMs) / kLeftShiftAnimMs;
-        if (u < 0.0) u = 0.0;
-        if (u >= 1.0) {
-            double finalX = bar->animToXDip;
-            bar->animCurXDip = finalX;
-            try { bar->shiftTransform->X(finalX); } catch (...) {}
-            StopShiftAnimationHooksOnUiThread(bar);
-            bar->layoutDirty.store(true);
-            WakeWorker();
-            return;
-        }
-        double inv = 1.0 - u;
-        double eased = 1.0 - inv * inv * inv;
-        double curX = bar->animFromXDip + (bar->animToXDip - bar->animFromXDip) * eased;
-        bar->animCurXDip = curX;
-        try {
-            bar->shiftTransform->X(curX);
-        } catch (...) {
-            StopShiftAnimationHooksOnUiThread(bar);
-        }
-    }
-
-    static void OnAnimFallbackTimer(HWND hWnd) {
-        std::shared_ptr<BarState> bar;
-        {
-            std::lock_guard<std::mutex> lk(g_asyncMtx);
-            auto it = g_msgWndBars.find(hWnd);
-            if (it != g_msgWndBars.end()) bar = it->second.lock();
-        }
-        if (!bar || !bar->animActive) {
-            KillTimer(hWnd, kAnimFallbackTimerId);
-            if (bar) bar->fallbackTimerId = 0;
-            return;
-        }
-        if (!bar->renderingHookActive || (QueryNowMsPrecise() - bar->animLastStepMs >= 28.0)) {
-            StepShiftAnimationOnUiThread(bar);
-        }
-    }
-
-    static void StartOrRetargetShiftAnimationOnUiThread(const std::shared_ptr<BarState>& bar, double targetTransXDip) {
-        if (!bar || !bar->shiftTransform || !*(bar->shiftTransform)) return;
-        bool targetChanged = std::abs(targetTransXDip - bar->lastAppliedTransXDip) > 0.75 ||
-            (targetTransXDip == 0.0 && bar->lastAppliedTransXDip != 0.0);
-        if (!targetChanged) return;
-
-        double fromX = bar->animCurXDip;
-        try { fromX = bar->shiftTransform->X(); } catch (...) {}
-        bar->lastAppliedTransXDip = targetTransXDip;
-        bar->animFromXDip = fromX;
-        bar->animToXDip = targetTransXDip;
-        if (std::abs(targetTransXDip - fromX) <= 0.1) {
-            bar->animCurXDip = targetTransXDip;
-            try { bar->shiftTransform->X(targetTransXDip); } catch (...) {}
-            StopShiftAnimationHooksOnUiThread(bar);
-            bar->layoutDirty.store(true);
-            WakeWorker();
-            return;
-        }
-
-        double nowMs = QueryNowMsPrecise();
-        bar->animStartMs = nowMs;
-        bar->animLastStepMs = nowMs;
-        bar->animCurXDip = fromX;
-        bar->animActive = true;
-
-        if (!bar->renderingHookActive) {
-            try {
-                std::weak_ptr<BarState> weakBar = bar;
-                auto handler = winrt::Windows::Foundation::EventHandler<winrt::Windows::Foundation::IInspectable>(
-                    [weakBar](winrt::Windows::Foundation::IInspectable const&, winrt::Windows::Foundation::IInspectable const&) {
-                        auto sb = weakBar.lock();
-                        if (!sb || !sb->animActive) return;
-                        StepShiftAnimationOnUiThread(sb);
-                    });
-                bar->renderingToken = Media::CompositionTarget::Rendering(handler);
-                bar->renderingHookActive = true;
-            } catch (...) {
-                bar->renderingHookActive = false;
-            }
-        }
-
-        HWND hMsg = reinterpret_cast<HWND>(bar->hMsgWndAtomic.load());
-        if (hMsg && IsWindow(hMsg) && bar->fallbackTimerId == 0) {
-            UINT_PTR id = SetTimer(hMsg, kAnimFallbackTimerId, 10, nullptr);
-            if (id != 0) bar->fallbackTimerId = kAnimFallbackTimerId;
-        }
-    }
-
-    // 仅在 UI 线程调用：清除水平平移变换、逐帧动画钩子及对称 Margin 标记
-    static void ClearRepeaterTranslation(const std::shared_ptr<BarState>& bar, const FrameworkElement& rep) {
-        if (bar) {
-            StopShiftAnimationHooksOnUiThread(bar);
-        }
-        if (bar && bar->shiftTransform && *(bar->shiftTransform)) {
-            try { bar->shiftTransform->X(0.0); } catch (...) {}
-        }
-        if (rep && bar) {
-            try {
-                if (bar->origRenderTransform && *(bar->origRenderTransform)) {
-                    rep.RenderTransform(*(bar->origRenderTransform));
-                } else if (bar->wrappedInGroup && bar->shiftTransform && *(bar->shiftTransform)) {
-                    if (auto existingGrp = rep.RenderTransform().try_as<Media::TransformGroup>()) {
-                        auto children = existingGrp.Children();
-                        void* targetAbi = winrt::get_abi(*(bar->shiftTransform));
-                        for (uint32_t i = 0; i < children.Size(); ++i) {
-                            if (winrt::get_abi(children.GetAt(i)) == targetAbi) {
-                                children.RemoveAt(i);
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    rep.ClearValue(UIElement::RenderTransformProperty());
-                }
-            } catch (...) {
-                try { rep.ClearValue(UIElement::RenderTransformProperty()); } catch (...) {}
-            }
-        } else if (rep) {
-            try { rep.ClearValue(UIElement::RenderTransformProperty()); } catch (...) {}
-        }
-        if (bar) {
-            bar->shiftTransform = nullptr;
-            bar->origRenderTransform = nullptr;
-            bar->wrappedInGroup = false;
-            bar->lastAppliedTransXDip = 0.0;
-            bar->animCurXDip = 0.0;
-            bar->animFromXDip = 0.0;
-            bar->animToXDip = 0.0;
-            bar->animStartMs = 0.0;
-            bar->animLastStepMs = 0.0;
-            bar->usingSymMargin = false;
-        }
-    }
-
     // mode: 0 = 右侧保护（TM 在右侧，或无 TM 屏保护本屏托盘），1 = 左侧保护（TM 停靠在任务栏左侧）
     static void ApplyFixedLayoutCore(const std::shared_ptr<BarState>& bar, const FrameworkElement& frame, const FrameworkElement& rep,
         double targetBoundaryPx, double sysLeftPx, double scale, int mode) {
@@ -1438,28 +1225,26 @@ namespace {
             try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
             try { rep.ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
             try { rep.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
+            try { rep.ClearValue(UIElement::RenderTransformProperty()); } catch (...) {}
             std::vector<FrameworkElement> allBtns;
             try { CollectAppButtons(frame, allBtns, 0, false); } catch (...) {}
             for (auto& b : allBtns) {
                 try { b.ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
             }
             try { bar->origMargin = rep.Margin(); } catch (...) { bar->origMargin = Thickness{0, 0, 0, 0}; }
-            ClearRepeaterTranslation(bar, rep);
             bar->lastAppliedMarginRightDip = -1.0;
             bar->lastAppliedMarginLeftDip = -1.0;
             bar->useMarginReserve = false;
-            bar->leftCompactReserve = false;
             bar->lastAppliedMode = -1;
             bar->cleanedNativeOnce.store(true);
             EnsureLayoutEventHook(bar, rep);
         }
 
-        //   1.5 模式切换（右停靠 <-> 左停靠）：先 ClearValue 清掉另一侧旧 Margin 与合成层平移，避免残留
+        //   1.5 模式切换（右停靠 <-> 左停靠）：先 ClearValue 清掉另一侧旧 Margin，避免残留
         if (bar->lastAppliedMode != -1 && bar->lastAppliedMode != mode) {
             try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
-            ClearRepeaterTranslation(bar, rep);
+            try { rep.ClearValue(UIElement::RenderTransformProperty()); } catch (...) {}
             bar->useMarginReserve = false;
-            bar->leftCompactReserve = false;
             bar->lastAppliedMarginLeftDip = -1.0;
             bar->lastAppliedMarginRightDip = -1.0;
         }
@@ -1478,119 +1263,40 @@ namespace {
         double maxAppRight = bar->evMaxAppRightPx.load();
         bool hasBounds = bar->evBoundsValid.load();
 
-        //   3. 布局策略：
-        //      - mode == 1（左停靠 TM，方案 B+B2+G1+S1）：
-        //          · 非紧凑态：保持 Margin ClearValue（Δx_local=0），以 TranslateTransform 逐帧平滑驱动；
-        //            平时 targetBoundaryPx <= nativeLeftPx 时 sPx=0（100% 原生屏幕正中心 ΔX=0）；
-        //            仅在插件扩宽或窗口增多撞线时，以 24 DIP（48px）留白平滑向右推开避让（钳制不碰右侧时钟）。
-        //          · 紧凑溢流态（带迟滞）：清除 Translation，切回原生单边 Margin.Left = mLeftFullDip。
-        //      - mode == 0（右保护）：双态状态机（纯原生居中态 <-> 单边 Margin.Right 预留态），带迟滞回差与原生居中预测防乒乓。
+        //   3. 统一双态排布策略（原生小组件模型：未挤占时零属性干预，挤占时单边固定 Margin 预留，三重防跳退出）：
+        //      - mode == 1（左停靠 TM）：平时保持原生屏幕正中心（ΔX=0），逼近 TM 右保护线时切入单边 Margin.Left；
+        //      - mode == 0（右保护）：平时保持原生屏幕正中心（ΔX=0），逼近 TM / 托盘左保护线时切入单边 Margin.Right。
         double mRightTargetDip = bar->origMargin.Right;
         double mLeftTargetDip = bar->origMargin.Left;
 
         if (mode == 1) {
             double trayLeftPx = static_cast<double>(rcTray.left);
             double trayRightPx = static_cast<double>(rcTray.right);
-            double trayCenterPx = 0.5 * (trayLeftPx + trayRightPx);
-            double rightLimitPx = trayRightPx - R_true_px;
-            double clockSafeRightPx = sysLeftEff - kGapDip * scale;
             double maxSafeLeftPx = DMax(0.0, (trayRightPx - trayLeftPx) - R_true_px - 80.0 * scale);
             double mLeftFullPx = DMin(DMax(0.0, targetBoundaryPx - trayLeftPx), maxSafeLeftPx);
-
-            double groupWidthPx = DMax(0.0, maxAppRight - minAppLeft);
-            double nativeLeftPx = trayCenterPx - 0.5 * groupWidthPx;
-            double nativeRightPx = trayCenterPx + 0.5 * groupWidthPx;
+            mLeftTargetDip = bar->origMargin.Left + mLeftFullPx / scale;
 
             if (hasBounds) {
-                if (!bar->leftCompactReserve) {
-                    if (groupWidthPx > 0.5 && targetBoundaryPx + groupWidthPx >= clockSafeRightPx - 16.0 * scale) {
-                        bar->leftCompactReserve = true;
+                double trayCenterPx = 0.5 * (trayLeftPx + trayRightPx);
+                double groupWidthPx = DMax(0.0, maxAppRight - minAppLeft);
+                double predictedNativeLeftPx = trayCenterPx - 0.5 * groupWidthPx;
+                if (!bar->useMarginReserve) {
+                    // 纯原生居中态 -> 单边 Margin.Left 预留态：仅在最左按钮逼近 TM 右保护线时切入
+                    if (groupWidthPx > 0.5 && minAppLeft <= targetBoundaryPx + kEnterSlackDip * scale) {
+                        bar->useMarginReserve = (mLeftFullPx > 0.5);
                     }
                 } else {
-                    if (maxAppRight < rightLimitPx - 40.0 * scale &&
-                        targetBoundaryPx + groupWidthPx < clockSafeRightPx - 80.0 * scale) {
-                        bar->leftCompactReserve = false;
-                    }
-                }
-            }
-
-            if (bar->leftCompactReserve) {
-                if (bar->shiftTransform || bar->animActive || bar->renderingHookActive || bar->lastAppliedTransXDip != 0.0 || bar->usingSymMargin) {
-                    ClearRepeaterTranslation(bar, rep);
-                }
-                mLeftTargetDip = bar->origMargin.Left + mLeftFullPx / scale;
-                bar->useMarginReserve = (mLeftFullPx > 0.5);
-            } else {
-                bar->useMarginReserve = false;
-                double sPx = 0.0;
-                if (hasBounds && groupWidthPx > 0.5) {
-                    double sNeededPx = DMax(0.0, targetBoundaryPx - nativeLeftPx);
-                    double sMaxRightPx = DMax(0.0, clockSafeRightPx - nativeRightPx);
-                    sPx = DMin(sNeededPx, sMaxRightPx);
-                }
-                double targetTransXDip = (sPx > 1.0) ? (sPx / scale) : 0.0;
-
-                if (!bar->shiftTransform) {
-                    try {
-                        auto localVal = rep.ReadLocalValue(UIElement::RenderTransformProperty());
-                        bool isUnset = (!localVal || localVal == DependencyProperty::UnsetValue());
-                        auto existing = rep.RenderTransform();
-                        if (!existing || isUnset) {
-                            Media::TranslateTransform tt;
-                            tt.X(0.0);
-                            rep.RenderTransform(tt);
-                            bar->shiftTransform = std::make_shared<Media::TranslateTransform>(tt);
-                            bar->origRenderTransform = nullptr;
-                            bar->wrappedInGroup = false;
-                            bar->animCurXDip = 0.0;
-                            bar->lastAppliedTransXDip = 0.0;
-                        } else if (auto existingTt = existing.try_as<Media::TranslateTransform>()) {
-                            bar->shiftTransform = std::make_shared<Media::TranslateTransform>(existingTt);
-                            bar->origRenderTransform = nullptr;
-                            bar->wrappedInGroup = false;
-                            try { bar->animCurXDip = existingTt.X(); } catch (...) {}
-                        } else if (auto existingGrp = existing.try_as<Media::TransformGroup>()) {
-                            Media::TranslateTransform tt;
-                            tt.X(0.0);
-                            existingGrp.Children().Append(tt);
-                            bar->shiftTransform = std::make_shared<Media::TranslateTransform>(tt);
-                            bar->origRenderTransform = nullptr;
-                            bar->wrappedInGroup = true;
-                            bar->animCurXDip = 0.0;
-                            bar->lastAppliedTransXDip = 0.0;
-                        } else {
-                            Media::TransformGroup grp;
-                            grp.Children().Append(existing);
-                            Media::TranslateTransform tt;
-                            tt.X(0.0);
-                            grp.Children().Append(tt);
-                            rep.RenderTransform(grp);
-                            bar->origRenderTransform = std::make_shared<Media::Transform>(existing);
-                            bar->shiftTransform = std::make_shared<Media::TranslateTransform>(tt);
-                            bar->wrappedInGroup = true;
-                            bar->animCurXDip = 0.0;
-                            bar->lastAppliedTransXDip = 0.0;
-                        }
-                    } catch (...) {}
-                }
-
-                if (bar->shiftTransform) {
-                    bar->usingSymMargin = false;
-                    StartOrRetargetShiftAnimationOnUiThread(bar, targetTransXDip);
-                } else {
-                    // 三级兜底：若 RenderTransform 不可用，使用对称 Margin(S,0,-S,0) 保证 Δx_local == 0 无过冲
-                    if (std::abs(targetTransXDip - bar->lastAppliedTransXDip) > 1.5 ||
-                        (targetTransXDip == 0.0 && bar->lastAppliedTransXDip != 0.0)) {
-                        if (targetTransXDip > 0.0) {
-                            try {
-                                rep.Margin(Thickness(targetTransXDip, bar->origMargin.Top, -targetTransXDip, bar->origMargin.Bottom));
-                                bar->usingSymMargin = true;
-                                bar->lastAppliedMarginLeftDip = targetTransXDip;
-                            } catch (...) {}
-                        } else {
-                            bar->usingSymMargin = false;
-                        }
-                        bar->lastAppliedTransXDip = targetTransXDip;
+                    // 退出单边预留态三重防跳保护（杜绝退出紧凑态时按钮瞬移到任务栏最左端 x=0）：
+                    //   1) 确认 Win11 已退出紧凑左贴齐态（按钮左缘已离开容器左边界 >= kNonCompactMinLeftDip）；
+                    //   2) 确认 ClearValue(Margin) 瞬时左移 mLeftFullPx 后第 1 帧也不会碰到 TM 右缘；
+                    //   3) 确认回到纯原生居中后，原生左缘仍有 >= kNativeExitBufferDip 的安全迟滞余量。
+                    bool hasStart = bar->evHasStartBtn.load();
+                    double nonCompactThreshDip = hasStart ? kNonCompactMinLeftDip : kNonCompactMinLeftFallbackDip;
+                    bool notCompactSpread = (minAppLeft > targetBoundaryPx + nonCompactThreshDip * scale);
+                    bool frame0Safe = (minAppLeft - mLeftFullPx >= targetBoundaryPx - kLeftGapDip * scale);
+                    bool nativeWillBeClear = (predictedNativeLeftPx > targetBoundaryPx + kNativeExitBufferDip * scale);
+                    if (groupWidthPx <= 0.5 || (notCompactSpread && frame0Safe && nativeWillBeClear)) {
+                        bar->useMarginReserve = false;
                     }
                 }
             }
@@ -1644,7 +1350,7 @@ namespace {
                     bar->lastAppliedMarginRightDip = mRightTargetDip;
                 }
             } else {
-                if (!bar->usingSymMargin && (bar->lastAppliedMarginRightDip >= 0.0 || bar->lastAppliedMarginLeftDip >= 0.0)) {
+                if (bar->lastAppliedMarginRightDip >= 0.0 || bar->lastAppliedMarginLeftDip >= 0.0) {
                     rep.ClearValue(FrameworkElement::MarginProperty());
                     bar->lastAppliedMarginRightDip = -1.0;
                     bar->lastAppliedMarginLeftDip = -1.0;
@@ -1736,22 +1442,11 @@ namespace {
             }
             bar->layoutUpdatedToken = winrt::event_token{};
         }
-        StopShiftAnimationHooksOnUiThread(bar);
         bar->evRep = nullptr;
         bar->useMarginReserve = false;
         bar->lastAppliedMode = -1;
         bar->lastAppliedMarginRightDip = -1.0;
         bar->lastAppliedMarginLeftDip = -1.0;
-        bar->lastAppliedTransXDip = 0.0;
-        bar->animCurXDip = 0.0;
-        bar->animFromXDip = 0.0;
-        bar->animToXDip = 0.0;
-        bar->animStartMs = 0.0;
-        bar->animLastStepMs = 0.0;
-        bar->shiftTransform = nullptr;
-        bar->origRenderTransform = nullptr;
-        bar->wrappedInGroup = false;
-        bar->usingSymMargin = false;
     }
 
     // frameDead（XAML 树失效重建）专用：在 UI 线程注销旧订阅并清理旧 rep 本地值，完成后放行 worker 重新定位绑定
@@ -1779,7 +1474,7 @@ namespace {
             if (!finished.compare_exchange_strong(expected, true)) return;
             if (bar) {
                 if (oldRep && *oldRep) {
-                    ClearRepeaterTranslation(bar, *oldRep);
+                    try { (*oldRep).ClearValue(UIElement::RenderTransformProperty()); } catch (...) {}
                     try { (*oldRep).ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
                     try { (*oldRep).ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
                 }
@@ -1822,7 +1517,7 @@ namespace {
                 // 先注销事件并清理 bar 内部状态（即使旧 rep 已失效也能正确清理状态字段与引用）
                 UnhookEventOnUiThread(bar);
                 if (rep && *rep) {
-                    ClearRepeaterTranslation(bar, *rep);
+                    try { (*rep).ClearValue(UIElement::RenderTransformProperty()); } catch (...) {}
                     try { (*rep).ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
                     try { (*rep).ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
                     try { (*rep).ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
@@ -1838,7 +1533,6 @@ namespace {
             if (bar) {
                 bar->applied.store(false);
                 bar->cleanedNativeOnce.store(false);
-                bar->leftCompactReserve = false;
             }
             Settle(); // 所有清理与计数结算完成后才释放 restoreInFlight，外层据此把 dllStatus 置为 3
         }
@@ -1977,78 +1671,9 @@ namespace {
         if (ok && res->hwnd && IsWindow(res->hwnd)) {
             bar->hMsgWnd = res->hwnd;
             bar->hMsgWndAtomic.store(reinterpret_cast<ULONG_PTR>(res->hwnd));
-            {
-                std::lock_guard<std::mutex> lk(g_asyncMtx);
-                g_msgWndBars[res->hwnd] = bar;
-            }
             return true;
         }
         return false;
-    }
-
-    // 仅 worker 线程调用：左停靠模式 3 秒峰值滑动窗口 + 插件条目消失 180ms 快速归位
-    static LONG ComputeEffectiveLeftReqWidth(const std::shared_ptr<BarState>& bar, const RECT& rcTray,
-        LONG reqWidth, LONG tmLeftPx, double scale, ULONGLONG nowTick, DWORD& nextWaitMs) {
-        if (!bar) return reqWidth;
-        auto& win = bar->reqWidthWindow;
-        win.erase(std::remove_if(win.begin(), win.end(),
-            [nowTick](const BarState::WidthSample& s) {
-                return nowTick >= s.tick && (nowTick - s.tick >= kLeftPeakHoldMs);
-            }), win.end());
-
-        LONG windowPeak = reqWidth;
-        for (const auto& s : win) {
-            if (s.widthPx > windowPeak) windowPeak = s.widthPx;
-        }
-
-        bool bigDrop = (windowPeak - reqWidth) >= static_cast<LONG>(std::llround(kLeftPeakQuickDropDip * scale));
-        bool nativeClear = true;
-        if (bar->evBoundsValid.load()) {
-            double groupW = DMax(0.0, bar->evMaxAppRightPx.load() - bar->evMinAppLeftPx.load());
-            double trayCenter = 0.5 * (static_cast<double>(rcTray.left) + static_cast<double>(rcTray.right));
-            double nativeL = trayCenter - 0.5 * groupW;
-            double rawBoundary = static_cast<double>(tmLeftPx + reqWidth) + kLeftPushGapDip * scale;
-            nativeClear = (rawBoundary <= nativeL);
-        }
-
-        if (bigDrop && nativeClear) {
-            if (bar->quickReleaseDueTick == 0) {
-                bar->quickReleaseDueTick = nowTick + kLeftQuickReleaseMs;
-            }
-            if (nowTick >= bar->quickReleaseDueTick) {
-                win.clear();
-                bar->quickReleaseDueTick = 0;
-            } else {
-                ULONGLONG rem = bar->quickReleaseDueTick - nowTick;
-                DWORD waitCand = static_cast<DWORD>(rem < 20 ? 20 : rem);
-                if (waitCand < nextWaitMs) nextWaitMs = waitCand;
-            }
-        } else {
-            bar->quickReleaseDueTick = 0;
-        }
-
-        if (!win.empty() && win.back().widthPx == reqWidth) {
-            win.back().tick = nowTick;
-        } else {
-            win.push_back(BarState::WidthSample{ nowTick, reqWidth });
-        }
-
-        LONG effWidth = reqWidth;
-        ULONGLONG latestMaxTick = nowTick;
-        for (const auto& s : win) {
-            if (s.widthPx > effWidth || (s.widthPx == effWidth && s.tick > latestMaxTick)) {
-                effWidth = s.widthPx;
-                latestMaxTick = s.tick;
-            }
-        }
-
-        if (effWidth > reqWidth) {
-            ULONGLONG expireAt = latestMaxTick + kLeftPeakHoldMs;
-            ULONGLONG rem = (expireAt > nowTick) ? (expireAt - nowTick) : 20;
-            DWORD waitCand = static_cast<DWORD>(rem < 20 ? 20 : rem);
-            if (waitCand < nextWaitMs) nextWaitMs = waitCand;
-        }
-        return effWidth;
     }
 
     static bool isPrimaryTrayWindow(HWND hTray) {
@@ -2210,8 +1835,6 @@ namespace {
                     bar->hasQueriedBoundsOnce = false;
                     bar->lastBoundsQueryTick = 0;
                     bar->settleDueTick = 0;
-                    bar->reqWidthWindow.clear();
-                    bar->quickReleaseDueTick = 0;
                     bar->layoutDirty.store(false);
 
                     HWND hMsg = reinterpret_cast<HWND>(bar->hMsgWndAtomic.load());
@@ -2258,21 +1881,16 @@ namespace {
                 int mode = 0;
                 double targetBoundaryPx = 0.0;
                 if (isTmBar && slotSide == 1) {
-                    // 左对齐分支（B2+G1）：TM 在左侧，按 3 秒峰值防抽动计算有效宽度，并留出 24 DIP（200% = 48px）舒适留白
+                    // 左对齐分支（原生小组件固定槽位模型）：左保护红线 = TM 右缘 + 8 DIP（200% = 16px）
                     mode = 1;
-                    LONG effReqWidth = ComputeEffectiveLeftReqWidth(bar, rcTray, reqWidth, tmLeftPx, scale, nowTick, nextWaitMs);
-                    targetBoundaryPx = static_cast<double>(tmLeftPx + effReqWidth) + kLeftPushGapDip * scale;
+                    targetBoundaryPx = static_cast<double>(tmLeftPx + reqWidth) + kLeftGapDip * scale;
                 } else if (isTmBar) {
                     // 右侧默认分支：右保护红线 = TM 左边缘 - 间距
                     mode = 0;
-                    bar->reqWidthWindow.clear();
-                    bar->quickReleaseDueTick = 0;
                     targetBoundaryPx = static_cast<double>(tmLeftPx) - kGapDip * scale;
                 } else {
                     // 无 TM 屏：保护本屏托盘/时钟
                     mode = 0;
-                    bar->reqWidthWindow.clear();
-                    bar->quickReleaseDueTick = 0;
                     targetBoundaryPx = sysLeftPx - kGapDip * scale;
                 }
 
@@ -2347,9 +1965,6 @@ namespace {
                             bar->lastPostedSysLeftPx = sysLeftPx;
                             bar->lastPostedTrayRect = rcTray;
                             bar->lastPostApplyTick = nowTick;
-                            if (mode == 1 && inputChanged) {
-                                bar->settleDueTick = nowTick + 280;
-                            }
                             if (isTmBar) {
                                 InterlockedExchange(&sh->slotLeftScreen, static_cast<LONG>(std::llround(targetBoundaryPx)));
                                 InterlockedExchange(&sh->slotTrayLeft, static_cast<LONG>(std::llround(sysLeftPx)));
