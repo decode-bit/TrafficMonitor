@@ -44,10 +44,12 @@
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.Numerics.h>
 #include <winrt/Windows.Graphics.Effects.h>
+#include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
@@ -554,6 +556,9 @@ namespace {
         winrt::event_token layoutUpdatedToken{};    // LayoutUpdated 订阅句柄（UI 线程注册/注销）
         std::shared_ptr<Controls::Primitives::Popup> nativeTipPopup; // 仅 UI 线程读写：explorer 原生 XAML 浮动弹窗（AcrylicBrush + ThemeShadow）
         std::shared_ptr<Controls::Border> nativeTipBorder;           // 仅 UI 线程读写
+        std::shared_ptr<Controls::Border> nativeTipNoiseLayer;       // 仅 UI 线程读写：1:1 物理像素磨砂微噪点层
+        std::shared_ptr<Media::Imaging::WriteableBitmap> nativeTipNoiseBmp; // 仅 UI 线程读写
+        std::shared_ptr<Media::ScaleTransform> nativeTipNoiseScale;  // 仅 UI 线程读写：按 DPI 反向缩放噪点
         std::shared_ptr<Controls::TextBlock> nativeTipText;          // 仅 UI 线程读写
         ElementTheme lastNativeTipTheme = ElementTheme::Default;     // 仅 UI 线程读写
         bool nativeTipOpen = false;                 // 仅 UI 线程读写
@@ -1471,6 +1476,9 @@ namespace {
         }
         bar->nativeTipPopup = nullptr;
         bar->nativeTipBorder = nullptr;
+        bar->nativeTipNoiseLayer = nullptr;
+        bar->nativeTipNoiseBmp = nullptr;
+        bar->nativeTipNoiseScale = nullptr;
         bar->nativeTipText = nullptr;
         bar->lastNativeTipTheme = ElementTheme::Default;
         bar->nativeTipOpen = false;
@@ -1491,6 +1499,48 @@ namespace {
             }
         }
         return theme;
+    }
+
+    struct __declspec(uuid("905a0fef-bc53-11df-8c49-001e4fc686da")) IBufferByteAccessLocal : ::IUnknown {
+        virtual HRESULT STDMETHODCALLTYPE Buffer(uint8_t** value) = 0;
+    };
+
+    static std::shared_ptr<Media::Imaging::WriteableBitmap> CreateAcrylicNoiseBitmap(int w = 960, int h = 640) {
+        try {
+            Media::Imaging::WriteableBitmap bmp(w, h);
+            auto buf = bmp.PixelBuffer();
+            if (!buf) return nullptr;
+            auto access = buf.try_as<IBufferByteAccessLocal>();
+            if (!access) return nullptr;
+            uint8_t* px = nullptr;
+            if (FAILED(access->Buffer(&px)) || !px) return nullptr;
+
+            uint32_t s = 0x9E3779B9u;
+            auto nextU = [&s]() -> double {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                return static_cast<double>(s) / 4294967296.0;
+            };
+
+            const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h);
+            for (size_t i = 0; i < count; ++i) {
+                double g = (nextU() + nextU() + nextU() - 1.5) * 92.0; // Irwin-Hall σ ≈ 46 -> @0.024 opacity σ ≈ 1.10
+                int v = static_cast<int>(std::llround(128.0 + g));
+                if (v < 0) v = 0;
+                else if (v > 255) v = 255;
+                uint8_t b = static_cast<uint8_t>(v);
+                size_t off = i * 4;
+                px[off + 0] = b;
+                px[off + 1] = b;
+                px[off + 2] = b;
+                px[off + 3] = 255;
+            }
+            bmp.Invalidate();
+            return std::make_shared<Media::Imaging::WriteableBitmap>(bmp);
+        } catch (...) {
+            return nullptr;
+        }
     }
 
     // ---------------- Win11 HostBackdrop Acrylic Composition Effect Interop (零额外链接库) ----------------
@@ -1610,8 +1660,8 @@ namespace {
                 brush.SetSourceParameter(L"backdrop", compositor.CreateHostBackdropBrush());
 
                 auto tintCol = isLight
-                    ? winrt::Windows::UI::Color{184, 248, 248, 250}
-                    : winrt::Windows::UI::Color{174, 44, 44, 46};
+                    ? winrt::Windows::UI::Color{194, 248, 248, 248}
+                    : winrt::Windows::UI::Color{184, 56, 56, 56};
                 brush.SetSourceParameter(L"tintColor", compositor.CreateColorBrush(tintCol));
 
                 CompositionBrush(brush);
@@ -1628,7 +1678,7 @@ namespace {
         }
     };
 
-    static void ApplyNativeTipTheme(const FrameworkElement& frame, Controls::Border& border, Controls::TextBlock& tb, ElementTheme theme) {
+    static void ApplyNativeTipTheme(const FrameworkElement& frame, Controls::Border& border, Controls::Border& noiseLayer, Controls::TextBlock& tb, ElementTheme theme) {
         bool isLight = (theme == ElementTheme::Light);
         try { border.RequestedTheme(theme); } catch (...) {}
 
@@ -1695,15 +1745,17 @@ namespace {
             }
         }
         try { border.CornerRadius(corner); } catch (...) {}
+        try { noiseLayer.CornerRadius(corner); } catch (...) {}
 
-        // Padding: 优先 WinUI 2.x ToolTipBorderPadding (9,6,9,8)，其次 ToolTipBorderThemePadding (8,5,8,7)
+        // Padding: 优先 WinUI 2.x ToolTipBorderPadding (9,6,9,8)，作用在文字 Margin 上使噪点层铺满整张卡片
         Thickness padding{9.0, 6.0, 9.0, 8.0};
         if (auto obj = tryRes(L"ToolTipBorderPadding")) {
             if (auto th = obj.try_as<Thickness>()) padding = *th;
         } else if (auto obj2 = tryRes(L"ToolTipBorderThemePadding")) {
             if (auto th = obj2.try_as<Thickness>()) padding = *th;
         }
-        try { border.Padding(padding); } catch (...) {}
+        try { border.Padding(Thickness{0.0, 0.0, 0.0, 0.0}); } catch (...) {}
+        try { tb.Margin(padding); } catch (...) {}
 
         // Foreground
         Media::Brush fgBrush{ nullptr };
@@ -1841,10 +1893,37 @@ namespace {
                     tb.MaxWidth(420.0);
                     tb.IsHitTestVisible(false);
 
+                    Controls::Border noiseLayer;
+                    noiseLayer.HorizontalAlignment(HorizontalAlignment::Stretch);
+                    noiseLayer.VerticalAlignment(VerticalAlignment::Stretch);
+                    noiseLayer.IsHitTestVisible(false);
+                    noiseLayer.Opacity(0.024);
+
+                    auto noiseBmp = CreateAcrylicNoiseBitmap(960, 640);
+                    std::shared_ptr<Media::ScaleTransform> noiseScale;
+                    if (noiseBmp && *noiseBmp) {
+                        Media::ScaleTransform st;
+                        st.ScaleX(1.0 / effScale);
+                        st.ScaleY(1.0 / effScale);
+                        Media::ImageBrush imgBrush;
+                        imgBrush.ImageSource(*noiseBmp);
+                        imgBrush.Stretch(Media::Stretch::None);
+                        imgBrush.AlignmentX(Media::AlignmentX::Left);
+                        imgBrush.AlignmentY(Media::AlignmentY::Top);
+                        imgBrush.Transform(st);
+                        noiseLayer.Background(imgBrush);
+                        noiseScale = std::make_shared<Media::ScaleTransform>(st);
+                    }
+
+                    Controls::Grid grid;
+                    grid.IsHitTestVisible(false);
+                    grid.Children().Append(noiseLayer);
+                    grid.Children().Append(tb);
+
                     Controls::Border border;
-                    border.Child(tb);
+                    border.Child(grid);
                     border.IsHitTestVisible(false);
-                    ApplyNativeTipTheme(*frame, border, tb, curTheme);
+                    ApplyNativeTipTheme(*frame, border, noiseLayer, tb, curTheme);
 
                     Controls::Primitives::Popup popup;
                     popup.XamlRoot(xr);
@@ -1855,20 +1934,31 @@ namespace {
 
                     try {
                         Automation::AutomationProperties::SetAccessibilityView(tb, Automation::Peers::AccessibilityView::Raw);
+                        Automation::AutomationProperties::SetAccessibilityView(noiseLayer, Automation::Peers::AccessibilityView::Raw);
+                        Automation::AutomationProperties::SetAccessibilityView(grid, Automation::Peers::AccessibilityView::Raw);
                         Automation::AutomationProperties::SetAccessibilityView(border, Automation::Peers::AccessibilityView::Raw);
                         Automation::AutomationProperties::SetAccessibilityView(popup, Automation::Peers::AccessibilityView::Raw);
                     } catch (...) {}
 
                     bar->nativeTipPopup = std::make_shared<Controls::Primitives::Popup>(popup);
                     bar->nativeTipBorder = std::make_shared<Controls::Border>(border);
+                    bar->nativeTipNoiseLayer = std::make_shared<Controls::Border>(noiseLayer);
+                    bar->nativeTipNoiseBmp = noiseBmp;
+                    bar->nativeTipNoiseScale = noiseScale;
                     bar->nativeTipText = std::make_shared<Controls::TextBlock>(tb);
                     bar->lastNativeTipTheme = curTheme;
                 } else {
                     if (bar->nativeTipPopup->XamlRoot() != xr) {
                         bar->nativeTipPopup->XamlRoot(xr);
                     }
+                    if (bar->nativeTipNoiseScale && *(bar->nativeTipNoiseScale)) {
+                        try {
+                            bar->nativeTipNoiseScale->ScaleX(1.0 / effScale);
+                            bar->nativeTipNoiseScale->ScaleY(1.0 / effScale);
+                        } catch (...) {}
+                    }
                     if (curTheme != bar->lastNativeTipTheme) {
-                        ApplyNativeTipTheme(*frame, *bar->nativeTipBorder, *bar->nativeTipText, curTheme);
+                        ApplyNativeTipTheme(*frame, *bar->nativeTipBorder, *bar->nativeTipNoiseLayer, *bar->nativeTipText, curTheme);
                         bar->lastNativeTipTheme = curTheme;
                     }
                 }
