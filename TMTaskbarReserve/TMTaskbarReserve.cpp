@@ -1789,9 +1789,10 @@ namespace {
                     if (vis && comp) {
                         auto batch = comp.CreateScopedBatch(winrt::Windows::UI::Composition::CompositionBatchTypes::Animation);
                         auto anim = comp.CreateScalarKeyFrameAnimation();
-                        auto ease = comp.CreateCubicBezierEasingFunction({0.0f, 0.0f}, {1.0f, 1.0f});
-                        anim.InsertKeyFrame(1.0f, 0.0f, ease);
-                        anim.Duration(std::chrono::milliseconds(100));
+                        auto ease = comp.CreateCubicBezierEasingFunction({0.25f, 0.1f}, {0.25f, 1.0f});
+                        anim.InsertKeyFrame(0.88f, 0.0f, ease);
+                        anim.InsertKeyFrame(1.0f, 0.0f);
+                        anim.Duration(std::chrono::milliseconds(182));
                         vis.StartAnimation(L"Opacity", anim);
                         batch.End();
                         std::weak_ptr<BarState> weakBar = bar;
@@ -1915,17 +1916,19 @@ namespace {
 
                 if (!isOpenNow) {
                     if (vis) {
-                        try { vis.Opacity(0.0f); } catch (...) {}
+                        try { vis.StopAnimation(L"Opacity"); vis.Opacity(0.0f); } catch (...) {}
                     }
                     bar->nativeTipOpenAtomic.store(true);
                     bar->nativeTipPopup->IsOpen(true);
                     if (vis && comp) {
                         try {
                             auto anim = comp.CreateScalarKeyFrameAnimation();
-                            auto ease = comp.CreateCubicBezierEasingFunction({0.0f, 0.0f}, {0.0f, 1.0f});
+                            auto ease = comp.CreateCubicBezierEasingFunction({0.25f, 0.1f}, {0.25f, 1.0f});
+                            anim.DelayTime(std::chrono::milliseconds(20));
+                            anim.DelayBehavior(winrt::Windows::UI::Composition::AnimationDelayBehavior::SetInitialValueBeforeDelay);
                             anim.InsertKeyFrame(0.0f, 0.0f);
                             anim.InsertKeyFrame(1.0f, 1.0f, ease);
-                            anim.Duration(std::chrono::milliseconds(110));
+                            anim.Duration(std::chrono::milliseconds(190));
                             vis.StartAnimation(L"Opacity", anim);
                         } catch (...) {
                             try { vis.Opacity(1.0f); } catch (...) {}
@@ -1936,9 +1939,9 @@ namespace {
                 } else if (wasClosing && vis && comp) {
                     try {
                         auto anim = comp.CreateScalarKeyFrameAnimation();
-                        auto ease = comp.CreateCubicBezierEasingFunction({0.0f, 0.0f}, {0.0f, 1.0f});
+                        auto ease = comp.CreateCubicBezierEasingFunction({0.25f, 0.1f}, {0.25f, 1.0f});
                         anim.InsertKeyFrame(1.0f, 1.0f, ease);
-                        anim.Duration(std::chrono::milliseconds(80));
+                        anim.Duration(std::chrono::milliseconds(140));
                         vis.StartAnimation(L"Opacity", anim);
                     } catch (...) {
                         try { vis.Opacity(1.0f); } catch (...) {}
