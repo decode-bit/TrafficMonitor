@@ -1,110 +1,72 @@
 **简体中文 | [English](./README_en-us.md)**
 
-# TrafficMonitor · Win11 任务栏零重叠修复版（社区维护 Fork）
+# TrafficMonitor · Win11 增强修复版
 
-> 本仓库 Fork 自原作者 [zhongyang219/TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor)，专门修复 **Windows 11（特别是 Build 26100 / 26200 / 26300 及以上新版本）开启「显示任务栏窗口」后，与系统任务栏按钮重叠** 的问题。下方完整保留了原作者的项目介绍。
+> 本仓库基于原作者 [zhongyang219/TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 修改维护，主要解决 **Windows 11（24H2 / 25H2 及以上）任务栏窗口与系统图标重叠** 的问题，顺便把悬停提示做成 Win11 原生风格，并合入了一批社区稳定性修复。下方完整保留了原作者的项目介绍。
 
 [![GitHub release](https://img.shields.io/github/v/release/decode-bit/TrafficMonitor?label=%E4%BF%AE%E5%A4%8D%E7%89%88%20Release&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/releases/latest)
 [![Build Avoid](https://img.shields.io/github/actions/workflow/status/decode-bit/TrafficMonitor/build-avoid.yml?branch=master&label=%E4%BA%91%E7%AB%AF%E7%BC%96%E8%AF%91&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/actions/workflows/build-avoid.yml)
 
-## 效果预览（实机实拍，非拼接图）
+## 效果预览
 
-测试环境：Windows 11 Build 26300.9974，3840×2160（200% 缩放）。
+测试环境：Windows 11 Build 26300，4K 分辨率（200% 缩放），实机截图。
 
-![修复后任务栏局部效果：应用按钮完整显示、TrafficMonitor 完整槽位、磨砂背景连续](Screenshots/Win11_Slot_Reserve_Preview.png)
+![修复后任务栏效果：应用图标完整显示、流量监控有独立位置、磨砂背景连续](Screenshots/Win11_Slot_Reserve_Preview.png)
 
 <details>
-<summary>点击查看全宽 3840px 任务栏实拍</summary>
+<summary>点击查看全宽任务栏实拍</summary>
 
 ![修复后全宽任务栏实拍](Screenshots/Win11_Slot_Reserve_Full.png)
 
 </details>
 
-副屏未开启任务栏窗口时（无 TM 屏）同样保持保护：按钮在副屏正中心原生居中，`Clash Verge` 等短中标签完整显示全词，右端绝不越过时钟与托盘前 12px 安全线，切屏瞬间也不失守：
+副屏没有开启流量监控时也会正常居中保护，不会压住右侧时钟和日期：
 
-![副屏无 TM 时正中心居中且绝不压时钟日期](Screenshots/Win11_Slot_Reserve_Secondary.png)
+![副屏居中且不压时钟日期](Screenshots/Win11_Slot_Reserve_Secondary.png)
 
-## 与官方原版对比
+## 这个版本改了什么
 
-| 对比项 | 官方原版 v1.86 | 本 Fork 修复版 |
-| --- | --- | --- |
-| 新版 Win11（Build 26xxx）系统识别 | `FindWindowExW` 找不到新版任务栏组件时**误判为 Win10**，走错经典任务栏逻辑导致错位重叠 | 增加子窗口遍历兜底识别，**正确进入 Win11 分支** |
-| 开启「显示任务栏窗口」后 | 压在 QQ、Clash、浏览器等任务栏按钮上 | TM 固定在通知区左侧专属槽位，按钮排布上限圈定在安全红线内，**零重叠**；未占满时按钮位置完全不动 |
-| TrafficMonitor 显示内容 | 被按钮遮挡 | **完整显示**（不精简、不隐藏任何监测项） |
-| 任务栏磨砂背景 | 压盖或剪短背景导致右侧露出壁纸断层 | **全宽连续无断层**（不压外层任务栏背景控件） |
-| 其他任务栏按钮位置与宽度（未占满时） | 被覆盖遮挡 | **与退出 TM 时完全一致**（实测每个按钮 `ΔX=0、ΔW=0`）：原生居中、原生全词宽，TM 就像不存在一样 |
-| 任务栏占满时的排布 | 按钮直接伸进 TM 底下重叠 | 仅在按钮群即将越过 TM 左侧安全线时，才由 Windows 原生紧凑规则压缩宽度避让；关窗减少后由系统原生动画一次性恢复 |
-| 系统任务栏合并设置（`TaskbarGlomLevel`） | — | **完全不修改** |
-| 退出 / 异常崩溃后 | — | **1~2 秒内自动清除全部修改**，任务栏按钮恢复原样；重启软件自动恢复预留 |
-| Direct2D 渲染下自定义字体 | 名称带字重后缀的字体（如 `OPPO Sans 4.0 Medium`）被当作家族名传给 DirectWrite，找不到家族后静默回退成默认微软雅黑 | **修复字体解析**：先校验是否为有效 DirectWrite 家族名；不是则经官方 GDI 互操作接口解析出真实家族名与字重（Medium→500、SemiBold→600 等），D2D 与 GDI 字形一致；普通字体行为不变 |
+- **任务栏不再打架**：给流量监控留出独立位置，不遮字、磨砂背景不断层。平时不影响其他图标位置；窗口开得太多时，系统会自动缩窄图标给它让位。支持主副双屏和左右停靠，退出软件后自动还原，不改你的系统合并设置。
+- **悬停提示像系统自带**：鼠标放上去不再被任务栏截断或闪烁，带 Win11 原生磨砂颗粒感和顺滑淡入淡出，弹出时也不会把旁边的应用图标挤偏。
+- **自定义字体不失效**：开启 Direct2D 渲染后，带粗细后缀的字体（比如 `OPPO Sans 4.0 Medium`）也能正常显示，不再偷偷变回默认微软雅黑。
+- **更稳更省心**：合入了上游社区精选修复——断电不容易丢配置、跨天不误删历史流量、不阻止系统关机、休眠唤醒不卡死、温度读取出错不反复弹窗，大字号和超长数字也不再被切边。
 
-## 下载与安装
+## 下载与版本选择
 
-前往本 Fork 的专属 Release 页面下载（**请勿下载上方原版链接中的官方包**，原版包不含此修复）：
+请到本仓库的专属页面下载（**别下错成下方原版链接的包**，原版不包含这些 Win11 修复）：
 
-👉 **最新版本下载页（始终指向最新自动构建）**：https://github.com/decode-bit/TrafficMonitor/releases/latest
-（如需历史版本，可在 https://github.com/decode-bit/TrafficMonitor/releases 列表中任选）
+- **最新版本**：https://github.com/decode-bit/TrafficMonitor/releases/latest
+- **历史版本**：https://github.com/decode-bit/TrafficMonitor/releases
 
-进入最新版本页面后，在下方 Assets 附件区按需选择：
-- **Standard x64（标准版，支持温度监控）**：下载以 `-Standard-x64.zip` 结尾的压缩包（需要管理员权限运行）
-- **Lite x64（Lite 版，无温度监控）**：下载以 `-Lite-x64.zip` 结尾的压缩包
+打开页面后，在底部附件里二选一：
 
-### 安装步骤
+- **Standard 版（`-Standard-x64.zip`）**：可以看 CPU / 显卡 / 硬盘温度，需要管理员权限运行。
+- **Lite 版（`-Lite-x64.zip`）**：不能看温度（网速、CPU、内存、显卡/硬盘占用和 CPU 频率都有），**不用管理员权限，不含温度驱动，一般不会被杀毒软件误报**。不需要看温度的话，直接下这版更省心。
 
-1. **全新使用**：解压 zip 到任意文件夹，**确保 `TMTaskbarReserve.dll` 与 `TrafficMonitor.exe` 始终在同一个目录**，然后运行 `TrafficMonitor.exe`，在设置中正常勾选「显示任务栏窗口」即可。
-2. **覆盖已有安装**：先**完全退出**正在运行的旧版 TrafficMonitor（右键托盘图标 → 退出），再把压缩包内的 `TrafficMonitor.exe` 和 `TMTaskbarReserve.dll` 复制进去覆盖（保留你原有的 `config.ini`、皮肤、`language` 文件夹及硬件监控库不动），重新启动即可。
-   - **重要提示（DLL 被 explorer 锁定）**：只要之前运行过本 Fork 并启用了任务栏槽位预留，`TMTaskbarReserve.dll` 就会加载进 `explorer.exe` 并常驻（模块不提供运行中自卸载），直接复制同名文件可能提示「文件正在使用」。覆盖升级前请先**重启一次资源管理器**（在任务管理器中找到「Windows 资源管理器」→ 右键「重新启动」），或将旧 `TMTaskbarReserve.dll` 改名移走后再拷入新版，然后启动新版 TrafficMonitor 即可。
-3. 本功能**默认自动开启**，无需修改系统设置。
+## 怎么安装和升级
 
-### 如何临时关闭区域预留？
+1. **全新安装**：把压缩包整个解压到任意文件夹，保证 `TrafficMonitor.exe` 和 `TMTaskbarReserve.dll` 待在同一个文件夹里，运行后右键开启「显示任务栏窗口」就行。
+2. **覆盖升级**：
+   - 先**彻底退出**旧版 TrafficMonitor（右键托盘图标 → 退出）。
+   - 去任务管理器**重启一次「Windows 资源管理器」**（避免旧版 `TMTaskbarReserve.dll` 正被系统占用，覆盖时提示文件正在使用）。
+   - 把新压缩包里的文件复制进去覆盖（Standard 版记得把 `OpenHardwareMonitorApi.dll` 也一起覆盖），保留你自己的 `config.ini` 和皮肤文件夹不动，再重新打开即可。
 
-如需恢复纯原版行为，关闭 TrafficMonitor 后，打开 `config.ini` 在 `[config]` 段添加或修改：
+## 想临时关掉任务栏避让？
+
+彻底退出 TrafficMonitor 后，打开 `config.ini`，在 `[config]` 下面加上这一行并保存，再重新打开就行：
 
 ```ini
 [config]
 win11_slot_reserve = 0
 ```
 
-保存后重新启动 TrafficMonitor 即可（`1`/`true` 为默认开启，`0`/`false` 为关闭）。
+想恢复默认避让，改成 `1` 或者删掉这行重新启动即可。（请务必先退出软件再改，不然退出时会被软件覆盖回去。）
 
-该开关已接入程序原生 `LoadConfig` / `SaveConfig` 配置读写路径：便携模式读写 exe 同目录的 `config.ini`，非便携（AppData）模式自动读写 `%APPDATA%\TrafficMonitor\config.ini`，不会串路径。注意请在 **退出 TM 后** 修改配置文件，以免退出时 `SaveConfig` 将内存中的当前值写回覆盖。
+## 更新日志与说明
 
-## 技术原理（供开发者与开源社区参考）
-
-本方案由两部分组成，代码均在本仓库内完全公开：
-
-1. **Win11 任务栏识别兜底（`TrafficMonitor/TrafficMonitor.cpp`）**
-   在新版 Windows 11（实测 Build 26300.9974）中，`Windows.UI.Composition.DesktopWindowContentBridge` 窗口真实存在于 `Shell_TrayWnd` 的子窗口列表中，但 Win32 `FindWindowExW` / `FindWindowW` 按类名查找会持续返回空句柄。官方原版 `CheckWindows11Taskbar()` 仅依赖该接口判断，导致 100% 误判为 Win10 并创建 `CClassicalTaskbarDlg` 去移动经典任务栏部件。本修复在 `FindWindowExW` 失败时，通过 `GetWindow(GW_CHILD)` + `GW_HWNDNEXT` 遍历 `Shell_TrayWnd` 直接子窗口并用 `GetClassNameW` 比对类名完成兜底识别。
-
-2. **任务栏原生排布预留（`TrafficMonitor/Win11SlotReserve.cpp` + `TMTaskbarReserve/TMTaskbarReserve.cpp`）**
-   - **外部标准诊断通道加载（无 `CreateRemoteThread` 远程线程注入）**：主程序启动 Win11 任务栏窗口时，由外部后台线程直接调用 Windows 自带的 `InitializeXamlDiagnosticsEx`（使用系统内置连接名 `VisualDiagConnection1`）请求 `explorer.exe` 加载同目录的纯 COM TAP 插件 `TMTaskbarReserve.dll`（DLL 仅导出标准 `DllGetClassObject` 等 COM 接口，不自行跨进程注入）。随后主程序将自身屏幕坐标、宽度与目标任务栏句柄写入共享内存（含双向心跳监控，不依赖任何第三方工具或常驻服务），并每 100ms 自检窗口父子关系与屏幕绝对位置，保证 TM 稳稳停在自己的固定槽位。
-   - **兼容 UAC 提权（Standard 版以管理员身份运行）**：共享内存内核对象在创建时附带兼容 Medium IL 的安全描述符（`SECURITY_ATTRIBUTES` + SDDL，带 Medium 完整性标签，DACL 仅授权 SYSTEM、Administrators 与已认证用户 `AU`，替代 `Everyone` 收紧最小权限），因此即使 Standard 标准版因 UAC 被提升为 High IL（管理员权限）运行，Medium IL 的 `explorer.exe` 内模块也能正常打开共享内存并通信，预留不会失效。
-   - 模块在 explorer 内通过公开的 XAML 诊断接口接入 Win11 任务栏可视化树，采用**双态自适应单边预留策略**，只作用于按钮排布容器 `TaskbarFrameRepeater`：永远不修改按钮对齐（保持原生 `Stretch`）、**绝不给单个应用按钮 `Taskbar.TaskListButton` 写 `MaxWidth`**、不改外层 `TaskbarFrame` 宽度（磨砂背景因此满宽连续）、不改注册表合并设置（`TaskbarAl` / `TaskbarGlomLevel` 一律不动）。
-   - **态一：纯原生居中态（默认，未占满时 100% 零属性干预，`ΔX=0, ΔW=0`）**：平时 `TaskbarFrameRepeater` 的 `Margin` 与 `MaxWidth` 都保持 `ClearValue`（原生初始状态）。只要应用按钮右边缘未逼近保护红线（TM 左边缘前 12px，或无 TM 屏的系统时钟左边界前 12px），**不写入任何 `Margin` 或 `MaxWidth`**，开始按钮与应用按钮的位置和全词宽度与「完全退出 TM」时逐像素一致。
-   - **态二：单边预留态（右边缘逼近红线时才切入，左墙彻底放开不挡空间）**：当应用按钮右边缘接近保护红线时，仅施加**单边 `Margin`**（右保护时只加 `Margin.Right`，左停靠保护时只加 `Margin.Left`），`MaxWidth` 始终放开（`ClearValue`），容器左边界保持 `0`：
-     - 过渡区（未触发原生紧凑）：由原生 `TaskbarCollapsibleLayout` 自行把按钮排布在安全右边界以内并保持全词标签，绝不压 TM；
-     - 重度拥挤（触发原生紧凑）：开始按钮直接左贴到屏幕最左 `x=0`，应用按钮铺满 `[0, 保护红线]`（比旧版对称 `MaxWidth` 把左边界焊在 237 时多出约 273px 可用宽度，左侧空间 100% 用上、大幅减少提前截字），右边缘精确停在 TM 左侧安全线以内。
-   - **迟滞回差防振荡 + 原生一次性恢复不蠕动**：退出单边预留态切回纯原生居中态时，设有 90 DIP（200% 缩放下 180px）的大迟滞回差并要求按钮已退出紧凑铺满态，临界点绝不来回乒乓；恢复目标仅为 `ClearValue` 或一次固定 `Margin`，所有位置与宽度动画 100% 交由 Windows 原生排布器一次性完成，**稳态幂等绝不重复写 setter、绝不按窗口数量小步逼近**，彻底杜绝「蠕动式恢复」。
-   - **切「背景透明」不复发重叠 + 三重触发稳态自检**：位置只取决于共享内存中的实时 `tmLeftPx` 与系统时钟/托盘几何，不依赖任何易漂移的按钮基线偏移；采用「输入参数变化立即投递 + 容器 `LayoutUpdated` 布局更新事件驱动（60ms 最小间隔合并去抖） + 1 秒低频兜底自检」三重触发。事件回调只通过弱引用异步投递 `PostMessage`，绝不直接重入修改 XAML 属性；切透明导致 XAML 属性或视觉树被重置后也能幂等恢复正确状态。
-   - **UI 线程零 UIA 调用（杜绝宿主线程 COM 重入/死锁）**：应用按钮左右边界 `QueryAppButtonsBounds` 只在后台 `ReserveWorkerThread` 线程通过 UIA 查询并写入原子缓存，Explorer 任务栏 UI 线程执行 `ApplyFixedLayoutCore` 时只读原子值做双态判断、绝不调用任何 UIA 接口，从根本上避免在宿主 UI 线程同步触发 `WM_GETOBJECT` / COM 重入导致右键菜单、托盘面板或拖拽图标时卡顿死锁。
-   - **纯异步消息派发与生命周期安全**：模块在 explorer 内为每个任务栏维护一个常驻隐藏消息窗口（`HWND_MESSAGE`），所有 XAML 属性修改任务统一通过 `PostMessage` 投递到目标窗口所属 UI 线程异步执行，跨线程参数全部由 `std::shared_ptr` 持有保活，事件订阅捕获弱引用并在 `Restore` 时在 UI 线程注销，彻底消除跨线程超时 UAF 隐患；稳态不遍历 `SnapshotRowItems`。所有间距常数统一以 DIP 定义并按 `DPI / 96` 自动缩放。
-   - **双屏独立维护 + 左停靠分支支持**：主屏与副屏（`Shell_TrayWnd` / `Shell_SecondaryTrayWnd`）各自独立维护状态机与订阅句柄，互不干扰；支持 `task_bar_wnd_on_left` 左侧停靠保护镜像分支。
-   - **退出即彻底还原 + 严格防重与重建重挂**：关闭「显示任务栏窗口」、退出 TM 或 TM 被强制结束（约 2 秒心跳超时）时，模块在 UI 线程注销 `LayoutUpdated` 事件并对所有曾接管的屏幕执行 `ClearValue`（清除 `Margin`、`MaxWidth`、`HorizontalAlignment` 及单按钮 `MaxWidth`），**所有清理与在途标记结算完成后才上报 `dllStatus = 3`（已还原）**，绝无「报了已还原但 Margin 残留」的情况；恢复任务带 `restoreInFlight` 原子防重与 10 秒超时自愈、计数结算析构兜底，不会因任务栏 UI 线程短暂繁忙而重复入队或泄漏计数。XAML 树失效重建（`frameDead`）时先投递 UI 线程任务注销旧订阅并复位 `eventHookActive` 后，再重新定位新树并挂接新 `LayoutUpdated`，重建后依然完整保持实时事件驱动。
-3. **Direct2D 下自定义字体解析修复（`TrafficMonitor/TaskBarDlgDrawCommon.cpp`）**
-   原版 `CDWriteHelper::SetFont` 直接把任务栏 `font.name` 作为字体家族名传给 `IDWriteFactory::CreateTextFormat`。对于可变字体（Variable Font）或单文件多字重字体，GDI 枚举出的字体名称往往带有字重后缀（如 `OPPO Sans 4.0 Medium`、`OPPO Sans 4.0 SemiBold`），而 DirectWrite 中的家族名（Family Name）仅为 `OPPO Sans 4.0`，`Medium` 只是 `wght=500` 的命名实例。因此原版在 GDI 下显示正常，切到 Direct2D 后因找不到该「家族」而静默回退为系统默认字体（微软雅黑）。
-   本 Fork 在创建 `TextFormat` 前先通过 `IDWriteFontCollection::FindFamilyName` 检查原名称是否为 DirectWrite 有效家族名：若是（绝大多数普通字体）则完全保持原版参数不变；若不是，则调用微软官方 `IDWriteGdiInterop::CreateFontFromLOGFONT` 将 GDI `LOGFONT` 解析为实际匹配的 `IDWriteFont`，提取其所在家族的可识别名称（再次经 `FindFamilyName` 校验）与真实字重 `GetWeight()` 传入 `CreateTextFormat`，解析失败时再回退原版参数兜底。全程仅调用系统 COM 接口，不新增任何外部依赖或链接库。任务栏窗口因切「背景透明」、GDI/D2D 切换等重建时会自动走同一修复逻辑。
-
-## 已知限制与适用范围
-
-- **支持右侧与左侧两种停靠**：默认在任务栏右侧（贴近通知区/托盘左侧）启用右侧保护红线；若勾选「任务栏窗口在左侧显示」（`config.ini` 中 `task_bar_wnd_on_left = true` 且系统任务栏居中）使 TM 停靠左侧，会自动切换至左侧保护分支（左保护红线 = TM 右边缘 + 间距，同时保护右侧系统托盘不被挤压）。
-- 任务栏总宽度有限：在任务栏未占满（原生按钮群在安全红线以内）时，按钮位置与标签宽度 100% 保持原生；只有当同时打开的窗口多到原生排布会撞上 TrafficMonitor 时，才按 Windows 原生规则压缩按钮宽度以避免重叠。
-- 本方案针对 Windows 11 24H2 / 25H2 及更新预览版（已实测 Build 26100~26300 系列任务栏结构）设计；若未来 Windows 大版本彻底更换任务栏控件结构，可能需要跟进适配。
-
-## 参与共建与上游关系
-
-- 欢迎通过本仓库的 [Issues](https://github.com/decode-bit/TrafficMonitor/issues) 反馈问题或提交 PR。
-- 作者 `zhongyang219` 及其贡献者拥有原版代码的全部版权与荣誉。「Win11 任务栏识别兜底」与「Direct2D 自定义字体解析修复」均为独立、通用的显示层 bug 修复（改动范围小、不依赖外部组件）；「任务栏槽位预留」因涉及 explorer 内 XAML 排布调整，以独立 Fork 形式维护，供社区自由使用与参考。所有改动仅发布于本 Fork，不向原作者提交 PR 或 Issue。
-- 云端自动编译与版本化发版：推送到 `master`（涉及代码或构建脚本改动）后，GitHub Actions 工作流 [`.github/workflows/build-avoid.yml`](.github/workflows/build-avoid.yml) 会自动编译槽位 DLL、Standard x64 与 Lite x64，并自动递增版本号（`v1.86.1-avoid`、`v1.86.2-avoid`……）**新建独立的 Git tag 与 GitHub Release**（tag 精确指向本次源码提交，压缩包文件名附带版本号，历史版本与安装包永久保留、绝不覆盖）。仅修改 README 等文档不会触发发版。
+- 详细改动记录见 [更新日志](./UpdateLog/update_log.md) 和 [Releases 页面](https://github.com/decode-bit/TrafficMonitor/releases)。
+- 反馈问题或提建议请到 [Issues](https://github.com/decode-bit/TrafficMonitor/issues)。
+- 本仓库为社区维护分支，原版版权与荣誉归原作者 `zhongyang219` 及贡献者所有。新版安装包通过 GitHub Actions [`.github/workflows/build-avoid.yml`](.github/workflows/build-avoid.yml) 手动触发编译并发布（不会在每次提交后自动发版）。
 
 ---
 

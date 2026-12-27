@@ -214,6 +214,10 @@ jobs:
     env:
       RELEASE_TAG: ${{ needs.prepare_version.outputs.tag }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Download Standard Artifact
         if: ${{ needs.build_standard.result == 'success' }}
         uses: actions/download-artifact@v4
@@ -241,29 +245,6 @@ jobs:
           if (-not $tag) { Write-Error "RELEASE_TAG is empty"; exit 1 }
           $title = ($tag -replace "^v", "V") + " (Win11 任务栏原生槽位预留版)"
 
-          $commits = @()
-          if ($prevTag) {
-            try {
-              $cmpRaw = gh api "repos/$env:GH_REPO/compare/$prevTag...$env:GITHUB_SHA" 2>$null
-              if ($LASTEXITCODE -eq 0 -and $cmpRaw) {
-                $cmp = $cmpRaw | ConvertFrom-Json
-                if ($cmp.commits) { $commits = @($cmp.commits) }
-              }
-            } catch {}
-          }
-          if ($commits.Count -eq 0) {
-            try {
-              $singleRaw = gh api "repos/$env:GH_REPO/commits/$env:GITHUB_SHA" 2>$null
-              if ($LASTEXITCODE -eq 0 -and $singleRaw) {
-                $commits = @($singleRaw | ConvertFrom-Json)
-              }
-            } catch {}
-          }
-
-          $nonMerge = @($commits | Where-Object { -not $_.parents -or $_.parents.Count -le 1 })
-          if ($nonMerge.Count -gt 0) { $commits = $nonMerge }
-          [array]::Reverse($commits)
-
           $lines = New-Object System.Collections.Generic.List[string]
           if ($prevTag) {
             $lines.Add(('## 更新日志（较 `{0}`）' -f $prevTag))
@@ -272,22 +253,77 @@ jobs:
           }
           $lines.Add('')
 
-          if ($commits.Count -gt 0) {
-            foreach ($c in $commits) {
-              $sha7 = if ($c.sha) { $c.sha.Substring(0, [Math]::Min(7, $c.sha.Length)) } else { '' }
-              $msg = if ($c.commit -and $c.commit.message) { [string]$c.commit.message } else { '' }
-              $msgLines = $msg -split "`r?`n"
-              $subject = if ($msgLines.Count -gt 0) { $msgLines[0].Trim() } else { '(no message)' }
-              $lines.Add(('- {0} (`{1}`)' -f $subject, $sha7))
-              for ($i = 1; $i -lt $msgLines.Count; $i++) {
-                $bodyLine = $msgLines[$i].Trim()
-                if (-not $bodyLine) { continue }
-                $bodyLine = $bodyLine -replace '^[-*]\s+', ''
-                $lines.Add(('  - {0}' -f $bodyLine))
+          $sectionLines = New-Object System.Collections.Generic.List[string]
+          $logPath = Join-Path (Get-Location) 'UpdateLog\update_log.md'
+          if (Test-Path $logPath) {
+            $allLines = [System.IO.File]::ReadAllLines($logPath, [System.Text.Encoding]::UTF8)
+            $headingPattern = '^##\s+' + [regex]::Escape($tag) + '(\s|$)'
+            $inSection = $false
+            foreach ($ln in $allLines) {
+              if (-not $inSection) {
+                if ($ln -match $headingPattern) {
+                  $inSection = $true
+                }
+                continue
               }
+              if ($ln -match '^##\s+' -or $ln -match '^---\s*$') {
+                break
+              }
+              $sectionLines.Add($ln)
+            }
+            while ($sectionLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($sectionLines[0])) {
+              $sectionLines.RemoveAt(0)
+            }
+            while ($sectionLines.Count -gt 0 -and [string]::IsNullOrWhiteSpace($sectionLines[$sectionLines.Count - 1])) {
+              $sectionLines.RemoveAt($sectionLines.Count - 1)
+            }
+          }
+
+          if ($sectionLines.Count -gt 0) {
+            foreach ($ln in $sectionLines) {
+              $lines.Add($ln)
             }
           } else {
-            $lines.Add(('- 例行构建发布 (`{0}`)' -f $env:GITHUB_SHA.Substring(0, 7)))
+            $commits = @()
+            if ($prevTag) {
+              try {
+                $cmpRaw = gh api "repos/$env:GH_REPO/compare/$prevTag...$env:GITHUB_SHA" 2>$null
+                if ($LASTEXITCODE -eq 0 -and $cmpRaw) {
+                  $cmp = $cmpRaw | ConvertFrom-Json
+                  if ($cmp.commits) { $commits = @($cmp.commits) }
+                }
+              } catch {}
+            }
+            if ($commits.Count -eq 0) {
+              try {
+                $singleRaw = gh api "repos/$env:GH_REPO/commits/$env:GITHUB_SHA" 2>$null
+                if ($LASTEXITCODE -eq 0 -and $singleRaw) {
+                  $commits = @($singleRaw | ConvertFrom-Json)
+                }
+              } catch {}
+            }
+
+            $nonMerge = @($commits | Where-Object { -not $_.parents -or $_.parents.Count -le 1 })
+            if ($nonMerge.Count -gt 0) { $commits = $nonMerge }
+            [array]::Reverse($commits)
+
+            if ($commits.Count -gt 0) {
+              foreach ($c in $commits) {
+                $sha7 = if ($c.sha) { $c.sha.Substring(0, [Math]::Min(7, $c.sha.Length)) } else { '' }
+                $msg = if ($c.commit -and $c.commit.message) { [string]$c.commit.message } else { '' }
+                $msgLines = $msg -split "`r?`n"
+                $subject = if ($msgLines.Count -gt 0) { $msgLines[0].Trim() } else { '(no message)' }
+                $lines.Add(('- {0} (`{1}`)' -f $subject, $sha7))
+                for ($i = 1; $i -lt $msgLines.Count; $i++) {
+                  $bodyLine = $msgLines[$i].Trim()
+                  if (-not $bodyLine) { continue }
+                  $bodyLine = $bodyLine -replace '^[-*]\s+', ''
+                  $lines.Add(('  - {0}' -f $bodyLine))
+                }
+              }
+            } else {
+              $lines.Add(('- 例行构建发布 (`{0}`)' -f $env:GITHUB_SHA.Substring(0, 7)))
+            }
           }
 
           if ($prevTag) {
@@ -297,9 +333,10 @@ jobs:
 
           $lines.Add('')
           $lines.Add('### 下载与升级提示')
-          $lines.Add('- **Standard 版**含温度监控接口（推荐）；**Lite 版**不含温度接口。请整包解压并确保 `TMTaskbarReserve.dll` 与 `TrafficMonitor.exe` 同目录。')
-          $lines.Add('- **覆盖升级**：先退出 TM 并重启 `explorer.exe`（避免旧版 `TMTaskbarReserve.dll` 被占用锁定），再覆盖新版文件。')
-          $lines.Add(('- 功能说明与配置选项（含 `win11_slot_reserve` 开关）请见 [README](https://github.com/{0}#readme)。' -f $env:GH_REPO))
+          $lines.Add('- **Standard 版**能看温度，需要管理员权限；**Lite 版**不含温度驱动，一般不被杀软误报（不需要看温度推荐选这版）。')
+          $lines.Add('- **全新使用**：整包解压，保持 `TMTaskbarReserve.dll` 和 `TrafficMonitor.exe` 在同一目录即可。')
+          $lines.Add('- **覆盖升级**：先退出旧版 TM，再在任务管理器重启一次 `Windows 资源管理器`（解除旧 DLL 占用），然后覆盖新版文件（标准版记得一并覆盖 `OpenHardwareMonitorApi.dll`）。')
+          $lines.Add(('- 更多说明与 `win11_slot_reserve` 开关用法见 [README](https://github.com/{0}#readme)。' -f $env:GH_REPO))
 
           $notesFile = "release_notes.md"
           $notesText = ($lines -join "`n") + "`n"
