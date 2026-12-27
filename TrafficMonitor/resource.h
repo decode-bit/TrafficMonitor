@@ -465,14 +465,18 @@
 #define ID_RESTORE_DEFAULT              33665
 #define IDC_SELECT_GPU_STATIC           1222
 #define IDC_GPU_ADAPTER                 1223
+#define IDD_TOOLTIP_ITEMS_DIALOG        349
+#define IDC_TOOLTIP_ITEMS_BUTTON        1224
+#define IDC_TOOLTIP_ITEMS_NOTE          1225
+#define ID_TOOLTIP_SETTINGS             33666
 
 // Next default values for new objects
 // 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        349
-#define _APS_NEXT_COMMAND_VALUE         33666
-#define _APS_NEXT_CONTROL_VALUE         1224
+#define _APS_NEXT_RESOURCE_VALUE        350
+#define _APS_NEXT_COMMAND_VALUE         33667
+#define _APS_NEXT_CONTROL_VALUE         1226
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif

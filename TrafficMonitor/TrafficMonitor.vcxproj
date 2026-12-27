@@ -840,6 +840,7 @@
     <ClInclude Include="Resource.h" />
     <ClInclude Include="SelectConnectionsDlg.h" />
     <ClInclude Include="SetItemOrderDlg.h" />
+    <ClInclude Include="TooltipItemsDlg.h" />
     <ClInclude Include="SettingsHelper.h" />
     <ClInclude Include="SimpleXML.h" />
     <ClInclude Include="SkinAutoAdaptSettingDlg.h" />
@@ -940,6 +941,7 @@
     <ClCompile Include="PluginUpdateHelper.cpp" />
     <ClCompile Include="SelectConnectionsDlg.cpp" />
     <ClCompile Include="SetItemOrderDlg.cpp" />
+    <ClCompile Include="TooltipItemsDlg.cpp" />
     <ClCompile Include="SettingsHelper.cpp" />
     <ClCompile Include="SimpleXML.cpp" />
     <ClCompile Include="SkinAutoAdaptSettingDlg.cpp" />

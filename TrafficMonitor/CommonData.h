@@ -2,6 +2,7 @@
 #pragma once
 #include "stdafx.h"
 #include "TaskbarItemOrderHelper.h"
+#include <algorithm>
 
 struct Date
 {
@@ -347,6 +348,61 @@ struct TaskBarSettingData : public PublicSettingData
     bool is_windows_web_experience_detected{ false }; //是否检测到Windows Web Experience小组件安装信息
 };
 
+enum TooltipItemId : int
+{
+    TTI_TODAY_TRAFFIC = 0,
+    TTI_UPLOAD_SPEED,
+    TTI_DOWNLOAD_SPEED,
+    TTI_CPU_USAGE,
+    TTI_MEMORY_USAGE,
+    TTI_CPU_FREQ,
+    TTI_GPU_USAGE,
+    TTI_GPU_MEMORY,
+    TTI_CPU_TEMP,
+    TTI_GPU_TEMP,
+    TTI_HDD_TEMP,
+    TTI_MAINBOARD_TEMP,
+    TTI_HDD_USAGE,
+    TTI_PLUGINS,
+    TTI_COUNT
+};
+
+constexpr unsigned int TooltipItemBit(int id) { return (id >= 0 && id < 32) ? (1u << id) : 0u; }
+constexpr unsigned int TTI_DEFAULT_MASK = (1u << TTI_COUNT) - 1u;
+
+inline std::vector<int> GetDefaultTooltipItemOrder()
+{
+    std::vector<int> order = {
+        TTI_TODAY_TRAFFIC, TTI_UPLOAD_SPEED, TTI_DOWNLOAD_SPEED,
+        TTI_CPU_USAGE, TTI_MEMORY_USAGE, TTI_CPU_FREQ,
+        TTI_GPU_USAGE, TTI_GPU_MEMORY,
+#ifndef WITHOUT_TEMPERATURE
+        TTI_CPU_TEMP, TTI_GPU_TEMP, TTI_HDD_TEMP, TTI_MAINBOARD_TEMP,
+#endif
+        TTI_HDD_USAGE, TTI_PLUGINS
+    };
+    return order;
+}
+
+inline std::vector<int> NormalizeTooltipItemOrder(const std::vector<int>& saved)
+{
+    std::vector<int> valid = GetDefaultTooltipItemOrder();
+    std::vector<int> out;
+    out.reserve(valid.size());
+    for (int id : saved)
+    {
+        if (std::find(valid.begin(), valid.end(), id) != valid.end() &&
+            std::find(out.begin(), out.end(), id) == out.end())
+            out.push_back(id);
+    }
+    for (int id : valid)
+    {
+        if (std::find(out.begin(), out.end(), id) == out.end())
+            out.push_back(id);
+    }
+    return out;
+}
+
 //选项设置中“常规设置”的数据
 struct GeneralSettingData
 {
@@ -406,6 +462,8 @@ struct GeneralSettingData
     }
 
     StringSet connections_hide;     //用于保存哪些网络要从“选择网络连接”子菜单项中隐藏
+    unsigned int tooltip_items{ TTI_DEFAULT_MASK }; //托盘与任务栏悬停提示显示的条目位掩码
+    std::vector<int> tooltip_item_order{ GetDefaultTooltipItemOrder() }; //悬停提示条目顺序
 };
 
 //定义监控时间间隔有效的最大值和最小值

@@ -284,7 +284,7 @@ CString CommonDisplayItem::GetItemValueText(bool is_main_window) const
         //显存
         case TDI_GPU_MEMORY:
             if (theApp.m_vram.valid)
-                str_value.Format(L"%.2f/%.2f%sGiB", theApp.m_vram.used / 1073741824.0,
+                str_value.Format(L"%.2f/%.2f%sGB", theApp.m_vram.used / 1073741824.0,
                     theApp.m_vram.total / 1073741824.0, cfg_data->separate_value_unit_with_space ? L" " : L"");
             else
                 str_value = L"--";
@@ -328,7 +328,7 @@ CString CommonDisplayItem::GetItemValueSampleText(bool is_main_window) const
             sample_str = _T("100 MB");
             break;
         case TDI_GPU_MEMORY:
-            sample_str = L"3.25/8.00 GiB";
+            sample_str = L"3.25/8.00 GB";
             break;
         case TDI_GPU_MEMORY_PERCENT:
             sample_str = L"41 %";
@@ -449,7 +449,7 @@ CString CommonDisplayItem::GetItemValueSampleText(bool is_main_window) const
             break;
         //显存
         case TDI_GPU_MEMORY:
-            sample_str = theApp.m_taskbar_data.separate_value_unit_with_space ? L"88.88/88.88 GiB" : L"88.88/88.88GiB";
+            sample_str = theApp.m_taskbar_data.separate_value_unit_with_space ? L"88.88/88.88 GB" : L"88.88/88.88GB";
             break;
         }
         return sample_str;
