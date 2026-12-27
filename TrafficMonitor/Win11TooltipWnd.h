@@ -1,5 +1,8 @@
 #pragma once
 #include <Windows.h>
+#include <d2d1.h>
+#include <dwrite.h>
+#include <wrl/client.h>
 #include <string>
 #include <vector>
 
@@ -24,14 +27,17 @@ public:
 private:
     static LRESULT CALLBACK WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
     bool EnsureWindowCreated();
-    void EnsureFont(UINT dpi);
-    void ApplyDwmAttributes();
+    bool EnsureTextFormat();
+    bool EnsureRenderTarget(int pixelW, int pixelH);
+    void DiscardRenderTarget();
+    void UpdateBrushes();
+    void ApplyBackdropAndDwm();
     void SplitLines();
     SIZE MeasureContent();
     RECT ComputeTargetRect(int tipW, int tipH) const;
     void ShowNow();
     void OnTimer(UINT_PTR timerId);
-    void Paint(HDC hdcPaint);
+    void Paint();
 
 private:
     HWND m_hWnd{ nullptr };
@@ -40,14 +46,14 @@ private:
     UINT m_dpi{ 96 };
     std::wstring m_text;
     std::vector<std::wstring> m_lines;
-    HFONT m_hFont{ nullptr };
-    UINT m_fontDpi{ 0 };
+    Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> m_pRenderTarget;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_pTextBrush;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> m_pBorderBrush;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> m_pTextFormat;
     bool m_visible{ false };
     bool m_pendingShow{ false };
     bool m_lightTheme{ false };
     bool m_dwmRounded{ false };
-    BYTE m_curAlpha{ 0 };
-    BYTE m_targetAlpha{ 245 };
-    ULONGLONG m_fadeStartTick{ 0 };
+    bool m_acrylicEnabled{ false };
     RECT m_lastRect{};
 };

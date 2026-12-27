@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Win11TooltipWnd.h"
+#include "D2D1Support.h"
 #include "WindowsSettingHelper.h"
 #include <algorithm>
 #include <cmath>
@@ -10,33 +11,79 @@ namespace
     const wchar_t kTooltipClassName[] = L"TMWin11TooltipWnd";
 
     constexpr UINT_PTR TIMER_SHOW_DELAY = 1;
-    constexpr UINT_PTR TIMER_FADE = 2;
     constexpr UINT_PTR TIMER_WATCHDOG = 3;
 
     constexpr UINT kShowDelayMs = 300;
-    constexpr UINT kFadeStepMs = 16;
-    constexpr double kFadeDurationMs = 110.0;
     constexpr UINT kWatchdogMs = 120;
+
+    constexpr float kPadXDip = 12.0f;
+    constexpr float kPadYDip = 10.0f;
+    constexpr float kLineGapDip = 3.5f;
+    constexpr float kMaxTextWDip = 400.0f;
 
     constexpr DWORD DWMWA_USE_IMMERSIVE_DARK_MODE_VAL = 20;
     constexpr DWORD DWMWA_WINDOW_CORNER_PREFERENCE_VAL = 33;
     constexpr DWORD DWMWA_BORDER_COLOR_VAL = 34;
     constexpr DWORD DWMWCP_ROUND_VAL = 2;
 
-    using PFN_DwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    constexpr DWORD WCA_ACCENT_POLICY = 19;
+    constexpr int ACCENT_ENABLE_ACRYLICBLURBEHIND = 4;
 
-    PFN_DwmSetWindowAttribute GetDwmSetWindowAttribute()
+    struct DWM_MARGINS
+    {
+        int cxLeftWidth;
+        int cxRightWidth;
+        int cyTopHeight;
+        int cyBottomHeight;
+    };
+
+    struct ACCENT_POLICY
+    {
+        int AccentState;
+        int AccentFlags;
+        DWORD GradientColor;
+        int AnimationId;
+    };
+
+    struct WINDOWCOMPOSITIONATTRIBDATA
+    {
+        DWORD Attribute;
+        PVOID Data;
+        SIZE_T SizeOfData;
+    };
+
+    using PFN_DwmSetWindowAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    using PFN_DwmExtendFrameIntoClientArea = HRESULT(WINAPI*)(HWND, const DWM_MARGINS*);
+    using PFN_SetWindowCompositionAttribute = BOOL(WINAPI*)(HWND, WINDOWCOMPOSITIONATTRIBDATA*);
+
+    struct BackdropApis
+    {
+        PFN_DwmSetWindowAttribute setAttr{ nullptr };
+        PFN_DwmExtendFrameIntoClientArea extendFrame{ nullptr };
+        PFN_SetWindowCompositionAttribute setCompAttr{ nullptr };
+    };
+
+    const BackdropApis& GetBackdropApis()
     {
         static bool s_loaded = false;
-        static PFN_DwmSetWindowAttribute s_fn = nullptr;
+        static BackdropApis s_apis{};
         if (!s_loaded)
         {
             s_loaded = true;
-            HMODULE hDwm = ::LoadLibraryW(L"dwmapi.dll");
-            if (hDwm)
-                s_fn = reinterpret_cast<PFN_DwmSetWindowAttribute>(::GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+            if (HMODULE hDwm = ::LoadLibraryW(L"dwmapi.dll"))
+            {
+                s_apis.setAttr = reinterpret_cast<PFN_DwmSetWindowAttribute>(
+                    ::GetProcAddress(hDwm, "DwmSetWindowAttribute"));
+                s_apis.extendFrame = reinterpret_cast<PFN_DwmExtendFrameIntoClientArea>(
+                    ::GetProcAddress(hDwm, "DwmExtendFrameIntoClientArea"));
+            }
+            if (HMODULE hUser = ::GetModuleHandleW(L"user32.dll"))
+            {
+                s_apis.setCompAttr = reinterpret_cast<PFN_SetWindowCompositionAttribute>(
+                    ::GetProcAddress(hUser, "SetWindowCompositionAttribute"));
+            }
         }
-        return s_fn;
+        return s_apis;
     }
 
     int ScaleDip(int dip, UINT dpi)
@@ -121,13 +168,8 @@ void CWin11TooltipWnd::UpdateText(const std::wstring& text, HWND hAnchor, HWND h
     if (newLight != m_lightTheme)
     {
         m_lightTheme = newLight;
-        m_targetAlpha = m_lightTheme ? 248 : 245;
-        ApplyDwmAttributes();
-        if (m_curAlpha > 0)
-        {
-            m_curAlpha = m_targetAlpha;
-            ::SetLayeredWindowAttributes(m_hWnd, 0, m_curAlpha, LWA_ALPHA);
-        }
+        ApplyBackdropAndDwm();
+        UpdateBrushes();
     }
 
     SIZE sz = MeasureContent();
@@ -148,12 +190,10 @@ void CWin11TooltipWnd::Hide()
 {
     m_pendingShow = false;
     m_visible = false;
-    m_curAlpha = 0;
 
     if (m_hWnd && ::IsWindow(m_hWnd))
     {
         ::KillTimer(m_hWnd, TIMER_SHOW_DELAY);
-        ::KillTimer(m_hWnd, TIMER_FADE);
         ::KillTimer(m_hWnd, TIMER_WATCHDOG);
         ::ShowWindow(m_hWnd, SW_HIDE);
     }
@@ -162,17 +202,13 @@ void CWin11TooltipWnd::Hide()
 void CWin11TooltipWnd::Destroy()
 {
     Hide();
+    DiscardRenderTarget();
+    m_pTextFormat.Reset();
     if (m_hWnd && ::IsWindow(m_hWnd))
     {
         ::DestroyWindow(m_hWnd);
     }
     m_hWnd = nullptr;
-    if (m_hFont)
-    {
-        ::DeleteObject(m_hFont);
-        m_hFont = nullptr;
-    }
-    m_fontDpi = 0;
     m_hAnchor = nullptr;
     m_hTaskbar = nullptr;
     m_text.clear();
@@ -212,8 +248,9 @@ bool CWin11TooltipWnd::EnsureWindowCreated()
             return false;
     }
 
+    // No WS_EX_LAYERED: Win11 Acrylic backdrop works cleanly with D2D premultiplied alpha HwndRenderTarget.
     m_hWnd = ::CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         kTooltipClassName,
         L"",
         WS_POPUP,
@@ -226,49 +263,159 @@ bool CWin11TooltipWnd::EnsureWindowCreated()
     return (m_hWnd && ::IsWindow(m_hWnd));
 }
 
-void CWin11TooltipWnd::EnsureFont(UINT dpi)
+bool CWin11TooltipWnd::EnsureTextFormat()
 {
-    UINT effDpi = (dpi > 0) ? dpi : 96;
-    if (m_hFont && m_fontDpi == effDpi)
-        return;
-
-    if (m_hFont)
+    if (m_pTextFormat)
+        return true;
+    try
     {
-        ::DeleteObject(m_hFont);
-        m_hFont = nullptr;
+        IDWriteFactory* pDWrite = CDWriteSupport::GetFactory();
+        if (!pDWrite)
+            return false;
+        HRESULT hr = pDWrite->CreateTextFormat(
+            L"Microsoft YaHei UI",
+            nullptr,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL,
+            DWRITE_FONT_STRETCH_NORMAL,
+            12.0f, // 9pt in DIPs
+            L"",
+            m_pTextFormat.GetAddressOf());
+        if (FAILED(hr) || !m_pTextFormat)
+            return false;
+        m_pTextFormat->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+        m_pTextFormat->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        return true;
     }
-
-    LOGFONTW lf{};
-    lf.lfHeight = -::MulDiv(9, static_cast<int>(effDpi), 72);
-    lf.lfWeight = FW_NORMAL;
-    lf.lfCharSet = DEFAULT_CHARSET;
-    lf.lfQuality = CLEARTYPE_QUALITY;
-    wcsncpy_s(lf.lfFaceName, L"Microsoft YaHei UI", _TRUNCATE);
-    m_hFont = ::CreateFontIndirectW(&lf);
-    m_fontDpi = effDpi;
+    catch (...)
+    {
+        m_pTextFormat.Reset();
+        return false;
+    }
 }
 
-void CWin11TooltipWnd::ApplyDwmAttributes()
+void CWin11TooltipWnd::DiscardRenderTarget()
+{
+    m_pBorderBrush.Reset();
+    m_pTextBrush.Reset();
+    m_pRenderTarget.Reset();
+}
+
+void CWin11TooltipWnd::UpdateBrushes()
+{
+    if (!m_pRenderTarget)
+        return;
+
+    D2D1_COLOR_F textColor = m_lightTheme
+        ? D2D1::ColorF(0x1A1A1Au, 1.0f)
+        : D2D1::ColorF(0xF3F3F3u, 1.0f);
+    D2D1_COLOR_F borderColor = m_lightTheme
+        ? D2D1::ColorF(0xD6D6D6u, 1.0f)
+        : D2D1::ColorF(0x484848u, 1.0f);
+
+    if (m_pTextBrush)
+        m_pTextBrush->SetColor(textColor);
+    else
+        m_pRenderTarget->CreateSolidColorBrush(textColor, m_pTextBrush.GetAddressOf());
+
+    if (m_pBorderBrush)
+        m_pBorderBrush->SetColor(borderColor);
+    else
+        m_pRenderTarget->CreateSolidColorBrush(borderColor, m_pBorderBrush.GetAddressOf());
+}
+
+bool CWin11TooltipWnd::EnsureRenderTarget(int pixelW, int pixelH)
+{
+    if (!m_hWnd || !::IsWindow(m_hWnd) || pixelW <= 0 || pixelH <= 0)
+        return false;
+
+    D2D1_SIZE_U targetSize = D2D1::SizeU(static_cast<UINT32>(pixelW), static_cast<UINT32>(pixelH));
+    if (m_pRenderTarget)
+    {
+        D2D1_SIZE_U cur = m_pRenderTarget->GetPixelSize();
+        if (cur.width != targetSize.width || cur.height != targetSize.height)
+            m_pRenderTarget->Resize(targetSize);
+        m_pRenderTarget->SetDpi(static_cast<float>(m_dpi), static_cast<float>(m_dpi));
+        return true;
+    }
+
+    try
+    {
+        ID2D1Factory* pFactory = CD2D1Support::GetFactory();
+        if (!pFactory)
+            return false;
+
+        D2D1_RENDER_TARGET_PROPERTIES rtProps = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+            static_cast<float>(m_dpi),
+            static_cast<float>(m_dpi));
+
+        D2D1_HWND_RENDER_TARGET_PROPERTIES hwndProps = D2D1::HwndRenderTargetProperties(
+            m_hWnd,
+            targetSize,
+            D2D1_PRESENT_OPTIONS_NONE);
+
+        HRESULT hr = pFactory->CreateHwndRenderTarget(
+            rtProps,
+            hwndProps,
+            m_pRenderTarget.GetAddressOf());
+        if (FAILED(hr) || !m_pRenderTarget)
+            return false;
+
+        m_pRenderTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        UpdateBrushes();
+        return true;
+    }
+    catch (...)
+    {
+        DiscardRenderTarget();
+        return false;
+    }
+}
+
+void CWin11TooltipWnd::ApplyBackdropAndDwm()
 {
     if (!m_hWnd || !::IsWindow(m_hWnd))
         return;
 
-    PFN_DwmSetWindowAttribute fn = GetDwmSetWindowAttribute();
-    if (!fn)
+    const BackdropApis& apis = GetBackdropApis();
+    if (apis.extendFrame)
     {
-        m_dwmRounded = false;
-        return;
+        const DWM_MARGINS margins{ -1, -1, -1, -1 };
+        apis.extendFrame(m_hWnd, &margins);
     }
 
-    BOOL dark = m_lightTheme ? FALSE : TRUE;
-    fn(m_hWnd, DWMWA_USE_IMMERSIVE_DARK_MODE_VAL, &dark, sizeof(dark));
+    m_dwmRounded = false;
+    if (apis.setAttr)
+    {
+        BOOL dark = m_lightTheme ? FALSE : TRUE;
+        apis.setAttr(m_hWnd, DWMWA_USE_IMMERSIVE_DARK_MODE_VAL, &dark, sizeof(dark));
 
-    DWORD pref = DWMWCP_ROUND_VAL;
-    HRESULT hrCorner = fn(m_hWnd, DWMWA_WINDOW_CORNER_PREFERENCE_VAL, &pref, sizeof(pref));
-    m_dwmRounded = SUCCEEDED(hrCorner);
+        DWORD pref = DWMWCP_ROUND_VAL;
+        HRESULT hrCorner = apis.setAttr(m_hWnd, DWMWA_WINDOW_CORNER_PREFERENCE_VAL, &pref, sizeof(pref));
+        m_dwmRounded = SUCCEEDED(hrCorner);
 
-    COLORREF borderColor = m_lightTheme ? RGB(214, 214, 214) : RGB(66, 66, 66);
-    fn(m_hWnd, DWMWA_BORDER_COLOR_VAL, &borderColor, sizeof(borderColor));
+        COLORREF borderColor = m_lightTheme ? RGB(214, 214, 214) : RGB(72, 72, 72);
+        apis.setAttr(m_hWnd, DWMWA_BORDER_COLOR_VAL, &borderColor, sizeof(borderColor));
+    }
+
+    m_acrylicEnabled = false;
+    if (apis.setCompAttr)
+    {
+        ACCENT_POLICY accent{};
+        accent.AccentState = ACCENT_ENABLE_ACRYLICBLURBEHIND;
+        accent.AccentFlags = 2;
+        // ABGR format: high-alpha dark charcoal (#262626 @ ~77%) or light (#F9F9F9 @ ~80%) matching Win11 native tray tooltip.
+        accent.GradientColor = m_lightTheme ? 0xCCF9F9F9u : 0xC4262626u;
+        accent.AnimationId = 0;
+
+        WINDOWCOMPOSITIONATTRIBDATA data{};
+        data.Attribute = WCA_ACCENT_POLICY;
+        data.Data = &accent;
+        data.SizeOfData = sizeof(accent);
+        m_acrylicEnabled = (apis.setCompAttr(m_hWnd, &data) != FALSE);
+    }
 }
 
 void CWin11TooltipWnd::SplitLines()
@@ -298,51 +445,62 @@ void CWin11TooltipWnd::SplitLines()
 
 SIZE CWin11TooltipWnd::MeasureContent()
 {
-    EnsureFont(m_dpi);
-    const int padX = ScaleDip(12, m_dpi);
-    const int padY = ScaleDip(10, m_dpi);
-    const int lineGap = ScaleDip(4, m_dpi);
-    const int maxTextW = ScaleDip(400, m_dpi);
+    const float scale = static_cast<float>(m_dpi > 0 ? m_dpi : 96) / 96.0f;
+    if (!EnsureTextFormat())
+    {
+        return SIZE{
+            (std::max)(1, static_cast<int>(std::ceil(kPadXDip * 2.0f * scale))),
+            (std::max)(1, static_cast<int>(std::ceil(kPadYDip * 2.0f * scale)))
+        };
+    }
 
-    HDC hdc = ::GetDC(m_hWnd);
-    if (!hdc)
-        return SIZE{ (std::max)(1, padX * 2), (std::max)(1, padY * 2) };
+    IDWriteFactory* pDWrite = nullptr;
+    try
+    {
+        pDWrite = CDWriteSupport::GetFactory();
+    }
+    catch (...)
+    {
+        pDWrite = nullptr;
+    }
+    if (!pDWrite)
+    {
+        return SIZE{
+            (std::max)(1, static_cast<int>(std::ceil(kPadXDip * 2.0f * scale))),
+            (std::max)(1, static_cast<int>(std::ceil(kPadYDip * 2.0f * scale)))
+        };
+    }
 
-    HFONT oldFont = m_hFont ? static_cast<HFONT>(::SelectObject(hdc, m_hFont)) : nullptr;
-
-    int maxW = 0;
-    int totalH = 0;
+    float maxW = 0.0f;
+    float totalH = 0.0f;
     for (size_t i = 0; i < m_lines.size(); ++i)
     {
         const std::wstring& line = m_lines[i];
-        int lineH = 0;
-        if (line.empty())
+        const wchar_t* textPtr = line.empty() ? L" " : line.c_str();
+        UINT32 textLen = line.empty() ? 1u : static_cast<UINT32>(line.size());
+
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(pDWrite->CreateTextLayout(
+            textPtr, textLen, m_pTextFormat.Get(), kMaxTextWDip, 4096.0f, layout.GetAddressOf())) && layout)
         {
-            TEXTMETRICW tm{};
-            if (::GetTextMetricsW(hdc, &tm))
-                lineH = tm.tmHeight;
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(layout->GetMetrics(&metrics)))
+            {
+                if (!line.empty() && metrics.widthIncludingTrailingWhitespace > maxW)
+                    maxW = metrics.widthIncludingTrailingWhitespace;
+                totalH += metrics.height;
+            }
         }
-        else
-        {
-            RECT rcLine{ 0, 0, maxTextW, 0 };
-            ::DrawTextW(hdc, line.c_str(), static_cast<int>(line.size()), &rcLine,
-                DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_WORDBREAK);
-            if (rcLine.right > maxW)
-                maxW = rcLine.right;
-            lineH = rcLine.bottom;
-        }
-        totalH += lineH;
         if (i + 1 < m_lines.size())
-            totalH += lineGap;
+            totalH += kLineGapDip;
     }
 
-    if (oldFont)
-        ::SelectObject(hdc, oldFont);
-    ::ReleaseDC(m_hWnd, hdc);
-
-    int w = (std::min)(maxTextW, maxW) + padX * 2;
-    int h = totalH + padY * 2;
-    return SIZE{ (std::max)(1, w), (std::max)(1, h) };
+    const float wDip = (std::min)(kMaxTextWDip, maxW) + kPadXDip * 2.0f;
+    const float hDip = totalH + kPadYDip * 2.0f;
+    return SIZE{
+        (std::max)(1, static_cast<int>(std::ceil(wDip * scale))),
+        (std::max)(1, static_cast<int>(std::ceil(hDip * scale)))
+    };
 }
 
 RECT CWin11TooltipWnd::ComputeTargetRect(int tipW, int tipH) const
@@ -381,19 +539,16 @@ RECT CWin11TooltipWnd::ComputeTargetRect(int tipW, int tipH) const
     int y = 0;
     if (tbW >= tbH)
     {
-        // Horizontal taskbar (bottom or top)
         x = rcAnc.left + ((rcAnc.right - rcAnc.left) - tipW) / 2;
         x = clampInt(x, rcMon.left + edgeMargin, rcMon.right - edgeMargin - tipW);
         if (rcTb.top > rcMon.top + monH / 2)
         {
-            // Bottom taskbar
             y = rcTb.top - gap - tipH;
             if (y < rcMon.top + edgeMargin)
                 y = rcMon.top + edgeMargin;
         }
         else
         {
-            // Top taskbar
             y = rcTb.bottom + gap;
             if (y > rcMon.bottom - edgeMargin - tipH)
                 y = (std::max)(rcMon.top + edgeMargin, rcMon.bottom - edgeMargin - tipH);
@@ -401,7 +556,6 @@ RECT CWin11TooltipWnd::ComputeTargetRect(int tipW, int tipH) const
     }
     else
     {
-        // Vertical taskbar (left or right)
         y = clampInt(rcAnc.top, rcMon.top + edgeMargin, rcMon.bottom - edgeMargin - tipH);
         if (rcTb.left < rcMon.left + monW / 2)
         {
@@ -434,15 +588,12 @@ void CWin11TooltipWnd::ShowNow()
 
     CWindowsSettingHelper::CheckWindows10LightTheme();
     m_lightTheme = CWindowsSettingHelper::IsWindows10LightTheme();
-    m_targetAlpha = m_lightTheme ? 248 : 245;
-    ApplyDwmAttributes();
+    ApplyBackdropAndDwm();
 
     SIZE sz = MeasureContent();
     RECT rcTarget = ComputeTargetRect(sz.cx, sz.cy);
     m_lastRect = rcTarget;
 
-    m_curAlpha = 0;
-    ::SetLayeredWindowAttributes(m_hWnd, 0, 0, LWA_ALPHA);
     ::SetWindowPos(m_hWnd, HWND_TOPMOST,
         rcTarget.left, rcTarget.top,
         rcTarget.right - rcTarget.left, rcTarget.bottom - rcTarget.top,
@@ -450,8 +601,6 @@ void CWin11TooltipWnd::ShowNow()
     m_visible = true;
     ::RedrawWindow(m_hWnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
 
-    m_fadeStartTick = ::GetTickCount64();
-    ::SetTimer(m_hWnd, TIMER_FADE, kFadeStepMs, nullptr);
     ::SetTimer(m_hWnd, TIMER_WATCHDOG, kWatchdogMs, nullptr);
 }
 
@@ -461,29 +610,6 @@ void CWin11TooltipWnd::OnTimer(UINT_PTR timerId)
     {
         ::KillTimer(m_hWnd, TIMER_SHOW_DELAY);
         ShowNow();
-        return;
-    }
-
-    if (timerId == TIMER_FADE)
-    {
-        if (!m_visible)
-        {
-            ::KillTimer(m_hWnd, TIMER_FADE);
-            return;
-        }
-        double elapsed = static_cast<double>(::GetTickCount64() - m_fadeStartTick);
-        double u = elapsed / kFadeDurationMs;
-        if (u >= 1.0)
-        {
-            m_curAlpha = m_targetAlpha;
-            ::SetLayeredWindowAttributes(m_hWnd, 0, m_curAlpha, LWA_ALPHA);
-            ::KillTimer(m_hWnd, TIMER_FADE);
-            return;
-        }
-        double inv = 1.0 - (std::max)(0.0, u);
-        double eased = 1.0 - inv * inv * inv;
-        m_curAlpha = static_cast<BYTE>(std::llround(static_cast<double>(m_targetAlpha) * eased));
-        ::SetLayeredWindowAttributes(m_hWnd, 0, m_curAlpha, LWA_ALPHA);
         return;
     }
 
@@ -497,7 +623,7 @@ void CWin11TooltipWnd::OnTimer(UINT_PTR timerId)
     }
 }
 
-void CWin11TooltipWnd::Paint(HDC hdcPaint)
+void CWin11TooltipWnd::Paint()
 {
     RECT rcClient{};
     ::GetClientRect(m_hWnd, &rcClient);
@@ -506,73 +632,73 @@ void CWin11TooltipWnd::Paint(HDC hdcPaint)
     if (w <= 0 || h <= 0)
         return;
 
-    EnsureFont(m_dpi);
-
-    HDC hdcMem = ::CreateCompatibleDC(hdcPaint);
-    HBITMAP hBmp = ::CreateCompatibleBitmap(hdcPaint, w, h);
-    if (!hdcMem || !hBmp)
-    {
-        if (hBmp) ::DeleteObject(hBmp);
-        if (hdcMem) ::DeleteDC(hdcMem);
+    if (!EnsureTextFormat() || !EnsureRenderTarget(w, h))
         return;
-    }
 
-    HBITMAP oldBmp = static_cast<HBITMAP>(::SelectObject(hdcMem, hBmp));
-    HFONT oldFont = m_hFont ? static_cast<HFONT>(::SelectObject(hdcMem, m_hFont)) : nullptr;
-
-    COLORREF bgColor = m_lightTheme ? RGB(249, 249, 249) : RGB(44, 44, 44);
-    COLORREF textColor = m_lightTheme ? RGB(26, 26, 26) : RGB(243, 243, 243);
-    COLORREF borderColor = m_lightTheme ? RGB(214, 214, 214) : RGB(66, 66, 66);
-
-    HBRUSH hBg = ::CreateSolidBrush(bgColor);
-    ::FillRect(hdcMem, &rcClient, hBg);
-    ::DeleteObject(hBg);
-
-    if (!m_dwmRounded)
+    IDWriteFactory* pDWrite = nullptr;
+    try
     {
-        HBRUSH hBorder = ::CreateSolidBrush(borderColor);
-        ::FrameRect(hdcMem, &rcClient, hBorder);
-        ::DeleteObject(hBorder);
+        pDWrite = CDWriteSupport::GetFactory();
+    }
+    catch (...)
+    {
+        pDWrite = nullptr;
+    }
+    if (!pDWrite || !m_pTextBrush)
+        return;
+
+    m_pRenderTarget->BeginDraw();
+    if (m_acrylicEnabled)
+    {
+        m_pRenderTarget->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    }
+    else
+    {
+        m_pRenderTarget->Clear(m_lightTheme
+            ? D2D1::ColorF(0xF9F9F9u, 1.0f)
+            : D2D1::ColorF(0x2C2C2Cu, 1.0f));
     }
 
-    ::SetBkMode(hdcMem, TRANSPARENT);
-    ::SetTextColor(hdcMem, textColor);
-
-    const int padX = ScaleDip(12, m_dpi);
-    const int padY = ScaleDip(10, m_dpi);
-    const int lineGap = ScaleDip(4, m_dpi);
-    const int availW = (std::max)(1, w - padX * 2);
-
-    int curY = padY;
+    float curYDip = kPadYDip;
     for (size_t i = 0; i < m_lines.size(); ++i)
     {
         const std::wstring& line = m_lines[i];
-        int lineH = 0;
-        if (line.empty())
+        const wchar_t* textPtr = line.empty() ? L" " : line.c_str();
+        UINT32 textLen = line.empty() ? 1u : static_cast<UINT32>(line.size());
+
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(pDWrite->CreateTextLayout(
+            textPtr, textLen, m_pTextFormat.Get(), kMaxTextWDip, 4096.0f, layout.GetAddressOf())) && layout)
         {
-            TEXTMETRICW tm{};
-            if (::GetTextMetricsW(hdcMem, &tm))
-                lineH = tm.tmHeight;
+            if (!line.empty())
+            {
+                m_pRenderTarget->DrawTextLayout(
+                    D2D1::Point2F(kPadXDip, curYDip),
+                    layout.Get(),
+                    m_pTextBrush.Get());
+            }
+            DWRITE_TEXT_METRICS metrics{};
+            if (SUCCEEDED(layout->GetMetrics(&metrics)))
+                curYDip += metrics.height;
         }
-        else
-        {
-            RECT rcCalc{ padX, curY, padX + availW, curY };
-            ::DrawTextW(hdcMem, line.c_str(), static_cast<int>(line.size()), &rcCalc,
-                DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_WORDBREAK);
-            RECT rcDraw{ padX, curY, padX + availW, rcCalc.bottom };
-            ::DrawTextW(hdcMem, line.c_str(), static_cast<int>(line.size()), &rcDraw,
-                DT_LEFT | DT_NOPREFIX | DT_WORDBREAK);
-            lineH = rcCalc.bottom - curY;
-        }
-        curY += lineH + lineGap;
+        curYDip += kLineGapDip;
     }
 
-    ::BitBlt(hdcPaint, 0, 0, w, h, hdcMem, 0, 0, SRCCOPY);
+    if (!m_dwmRounded && m_pBorderBrush)
+    {
+        D2D1_SIZE_F szDip = m_pRenderTarget->GetSize();
+        m_pRenderTarget->DrawRectangle(
+            D2D1::RectF(0.5f, 0.5f, szDip.width - 0.5f, szDip.height - 0.5f),
+            m_pBorderBrush.Get(),
+            1.0f);
+    }
 
-    if (oldFont) ::SelectObject(hdcMem, oldFont);
-    ::SelectObject(hdcMem, oldBmp);
-    ::DeleteObject(hBmp);
-    ::DeleteDC(hdcMem);
+    HRESULT hr = m_pRenderTarget->EndDraw();
+    if (hr == D2DERR_RECREATE_TARGET)
+    {
+        DiscardRenderTarget();
+        ::InvalidateRect(m_hWnd, nullptr, FALSE);
+    }
 }
 
 LRESULT CALLBACK CWin11TooltipWnd::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
@@ -604,16 +730,19 @@ LRESULT CALLBACK CWin11TooltipWnd::WndProc(HWND hWnd, UINT msg, WPARAM wParam, L
     case WM_PAINT:
     {
         PAINTSTRUCT ps{};
-        HDC hdc = ::BeginPaint(hWnd, &ps);
+        ::BeginPaint(hWnd, &ps);
         if (self)
-            self->Paint(hdc);
+            self->Paint();
         ::EndPaint(hWnd, &ps);
         return 0;
     }
     case WM_NCDESTROY:
         ::SetWindowLongPtrW(hWnd, GWLP_USERDATA, 0);
         if (self && self->m_hWnd == hWnd)
+        {
+            self->DiscardRenderTarget();
             self->m_hWnd = nullptr;
+        }
         break;
     default:
         break;
