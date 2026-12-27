@@ -354,7 +354,7 @@ inline DisplayItemSet GetDefaultTooltipDisplayItems()
 {
     return DisplayItemSet{
         TDI_TODAY_TRAFFIC, TDI_UP, TDI_DOWN,
-        TDI_CPU, TDI_MEMORY, TDI_CPU_FREQ,
+        TDI_CPU, TDI_MEMORY,
         TDI_GPU_USAGE, TDI_GPU_MEMORY,
 #ifndef WITHOUT_TEMPERATURE
         TDI_CPU_TEMP, TDI_GPU_TEMP, TDI_HDD_TEMP, TDI_MAIN_BOARD_TEMP,

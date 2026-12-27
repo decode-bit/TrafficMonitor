@@ -289,6 +289,9 @@
     <ClInclude Include="TaskBarSettingsDlg.h">
       <Filter>源文件和头文件\对话框类\选项设置对话框</Filter>
     </ClInclude>
+    <ClInclude Include="TaskbarTooltipItemsDlg.h">
+      <Filter>源文件和头文件\对话框类\选项设置对话框</Filter>
+    </ClInclude>
     <ClInclude Include="OptionsDlg.h">
       <Filter>源文件和头文件\对话框类\选项设置对话框</Filter>
     </ClInclude>
@@ -601,6 +604,9 @@
       <Filter>源文件和头文件\对话框类\选项设置对话框</Filter>
     </ClCompile>
     <ClCompile Include="TaskBarSettingsDlg.cpp">
+      <Filter>源文件和头文件\对话框类\选项设置对话框</Filter>
+    </ClCompile>
+    <ClCompile Include="TaskbarTooltipItemsDlg.cpp">
       <Filter>源文件和头文件\对话框类\选项设置对话框</Filter>
     </ClCompile>
     <ClCompile Include="OptionsDlg.cpp">

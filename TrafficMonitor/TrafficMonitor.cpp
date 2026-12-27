@@ -174,7 +174,7 @@ void CTrafficMonitorApp::LoadConfig()
     m_taskbar_data.specify_each_item_color = ini.GetBool(L"task_bar", L"specify_each_item_color", false);
     //m_cfg_data.m_tbar_show_cpu_memory = ini.GetBool(_T("task_bar"), _T("task_bar_show_cpu_memory"), false);
     m_taskbar_data.display_item.FromInt(ini.GetInt(L"task_bar", L"tbar_display_item", DisplayItemSet{ TDI_UP, TDI_DOWN }.ToInt()));
-    m_taskbar_data.tooltip_display_item.FromInt(ini.GetInt(L"task_bar", L"tbar_tooltip_display_item", GetDefaultTooltipDisplayItems().ToInt()));
+    m_taskbar_data.tooltip_display_item.FromInt(ini.GetInt(L"task_bar", L"tbar_tooltip_items", GetDefaultTooltipDisplayItems().ToInt()));
     m_taskbar_data.show_taskbar_wnd_in_secondary_display = ini.GetBool(L"task_bar", L"show_taskbar_wnd_in_secondary_display", false);
     m_taskbar_data.secondary_display_index = ini.GetInt(L"task_bar", L"secondary_display_index", 0);
 
@@ -263,7 +263,7 @@ void CTrafficMonitorApp::LoadConfig()
     m_taskbar_data.plugin_display_item.FromString(ini.GetString(L"task_bar", L"plugin_display_item", L""));
     {
         std::wstring tooltip_plugin_str;
-        if (ini.GetString(L"task_bar", L"tbar_tooltip_plugin_item", tooltip_plugin_str))
+        if (ini.GetString(L"task_bar", L"tbar_tooltip_plugin_items", tooltip_plugin_str))
         {
             m_taskbar_data.tooltip_plugin_item.FromString(tooltip_plugin_str);
         }
@@ -393,7 +393,7 @@ void CTrafficMonitorApp::SaveConfig()
     ini.WriteBool(L"task_bar", L"specify_each_item_color", m_taskbar_data.specify_each_item_color);
     //ini.WriteBool(L"task_bar", L"task_bar_show_cpu_memory", m_cfg_data.m_tbar_show_cpu_memory);
     ini.WriteInt(L"task_bar", L"tbar_display_item", m_taskbar_data.display_item.ToInt());
-    ini.WriteInt(L"task_bar", L"tbar_tooltip_display_item", m_taskbar_data.tooltip_display_item.ToInt());
+    ini.WriteInt(L"task_bar", L"tbar_tooltip_items", m_taskbar_data.tooltip_display_item.ToInt());
     ini.SaveFontData(L"task_bar", m_taskbar_data.font);
     //ini.WriteBool(L"task_bar", L"task_bar_swap_up_down", m_taskbar_data.swap_up_down);
     ini.WriteBool(L"task_bar", L"show_taskbar_wnd_in_secondary_display", m_taskbar_data.show_taskbar_wnd_in_secondary_display);
@@ -435,7 +435,7 @@ void CTrafficMonitorApp::SaveConfig()
 
     ini.WriteString(L"task_bar", L"item_order", m_taskbar_data.item_order.ToString());
     ini.WriteString(L"task_bar", L"plugin_display_item", m_taskbar_data.plugin_display_item.ToString());
-    ini.WriteString(L"task_bar", L"tbar_tooltip_plugin_item", m_taskbar_data.tooltip_plugin_item.ToString());
+    ini.WriteString(L"task_bar", L"tbar_tooltip_plugin_items", m_taskbar_data.tooltip_plugin_item.ToString());
     ini.WriteBool(L"task_bar", L"auto_save_taskbar_color_settings_to_preset", m_taskbar_data.auto_save_taskbar_color_settings_to_preset);
 
     ini.WriteBool(L"task_bar", L"show_netspeed_figure", m_taskbar_data.show_netspeed_figure);

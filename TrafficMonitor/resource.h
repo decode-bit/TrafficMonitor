@@ -466,14 +466,16 @@
 #define IDC_SELECT_GPU_STATIC           1222
 #define IDC_GPU_ADAPTER                 1223
 #define IDC_TOOLTIP_ITEMS_NOTE          1225
+#define IDC_TOOLTIP_ITEMS_BUTTON        1226
+#define IDD_TASKBAR_TOOLTIP_ITEMS_DIALOG 349
 
 // Next default values for new objects
 // 
 #ifdef APSTUDIO_INVOKED
 #ifndef APSTUDIO_READONLY_SYMBOLS
-#define _APS_NEXT_RESOURCE_VALUE        349
+#define _APS_NEXT_RESOURCE_VALUE        350
 #define _APS_NEXT_COMMAND_VALUE         33666
-#define _APS_NEXT_CONTROL_VALUE         1226
+#define _APS_NEXT_CONTROL_VALUE         1227
 #define _APS_NEXT_SYMED_VALUE           101
 #endif
 #endif
