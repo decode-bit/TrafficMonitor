@@ -2,7 +2,7 @@
 
 # TrafficMonitor · Win11 增强修复版
 
-> 本仓库基于原作者 [zhongyang219/TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 修改维护，主要解决 **Windows 11（24H2 / 25H2 及以上）任务栏窗口与系统图标重叠** 的问题，顺便把悬停提示做成 Win11 原生风格，并合入了一批社区稳定性修复。下方完整保留了原作者的项目介绍。
+> 基于原作者 [zhongyang219/TrafficMonitor](https://github.com/zhongyang219/TrafficMonitor) 维护的 Win11 顺手修复版——原版在 Win11 上会压住任务栏图标、悬停提示丑且常被切掉、长期使用还会碰到一些烦人的小毛病，这个版本把这些痛点一次性修顺了。下方完整保留了原作者的项目介绍。
 
 [![GitHub release](https://img.shields.io/github/v/release/decode-bit/TrafficMonitor?label=%E4%BF%AE%E5%A4%8D%E7%89%88%20Release&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/releases/latest)
 [![Build Avoid](https://img.shields.io/github/actions/workflow/status/decode-bit/TrafficMonitor/build-avoid.yml?branch=master&label=%E4%BA%91%E7%AB%AF%E7%BC%96%E8%AF%91&logo=github&style=flat-square)](https://github.com/decode-bit/TrafficMonitor/actions/workflows/build-avoid.yml)
@@ -24,36 +24,40 @@
 
 ![副屏居中且不压时钟日期](Screenshots/Win11_Slot_Reserve_Secondary.png)
 
-## 这个版本改了什么
+## 和官方原版比，用起来有什么不一样？
 
-- **任务栏不再打架**：给流量监控留出独立位置，不遮字、磨砂背景不断层。平时不影响其他图标位置；窗口开得太多时，系统会自动缩窄图标给它让位。支持主副双屏和左右停靠，退出软件后自动还原，不改你的系统合并设置。
-- **悬停提示像系统自带**：鼠标放上去不再被任务栏截断或闪烁，带 Win11 原生磨砂颗粒感和顺滑淡入淡出，弹出时也不会把旁边的应用图标挤偏。
-- **自定义字体不失效**：开启 Direct2D 渲染后，带粗细后缀的字体（比如 `OPPO Sans 4.0 Medium`）也能正常显示，不再偷偷变回默认微软雅黑。
-- **更稳更省心**：合入了上游社区精选修复——断电不容易丢配置、跨天不误删历史流量、不阻止系统关机、休眠唤醒不卡死、温度读取出错不反复弹窗，大字号和超长数字也不再被切边。
+| 你平时遇到的情况 | 官方原版 v1.86 | 换成本修复版之后 |
+| --- | --- | --- |
+| 在新版 Win11 开启任务栏显示 | 网速文字直接压在应用图标上，重叠成一团，磨砂背景还可能断层（原项目 [#1306](https://github.com/zhongyang219/TrafficMonitor/issues/1306)、[#850](https://github.com/zhongyang219/TrafficMonitor/issues/850)、[#1129](https://github.com/zhongyang219/TrafficMonitor/issues/1129)、[#1309](https://github.com/zhongyang219/TrafficMonitor/issues/1309)、[#1718](https://github.com/zhongyang219/TrafficMonitor/issues/1718)） | 网速有专属空位，**绝不和图标打架**；窗口少时图标位置完全不动，开多了系统会自动挤出空位，磨砂背景也保持完整 |
+| 双屏电脑 / 任务栏放左侧 | 副屏有时不保护、点副屏开始按钮可能乱跳，或左侧停靠时图标跟着抖动 | 主副屏都能稳稳显示，左右停靠都顺手，副屏没开监控时也不会压住时钟和日期 |
+| 鼠标移到任务栏网速上看详情 | 弹出老式白框，常被任务栏底边切掉一半，有时还会文字闪烁 | 变成 **Win11 系统同款毛玻璃提示框**，带顺滑淡入淡出和细腻磨砂颗粒感，不截断、不闪烁、也不挤偏旁边图标 |
+| 换了自己喜欢的字体（如 OPPO Sans Medium） | 开启平滑字体（Direct2D）后带粗细名字的字体会失效，悄悄变回微软雅黑 | 选什么字体就显示什么字体，粗细也准确 |
+| 长期挂机、休眠唤醒、断电或关机 | 偶尔遇到休眠唤醒无网速/卡死（原项目 [#1126](https://github.com/zhongyang219/TrafficMonitor/issues/1126)、[#1784](https://github.com/zhongyang219/TrafficMonitor/issues/1784)、[#2056](https://github.com/zhongyang219/TrafficMonitor/issues/2056)）、断电丢配置（[#2300](https://github.com/zhongyang219/TrafficMonitor/issues/2300)）、硬件报错反复弹窗（[#2000](https://github.com/zhongyang219/TrafficMonitor/issues/2000)）、大字号或超长数字被切边（[#2415](https://github.com/zhongyang219/TrafficMonitor/issues/2415)、[#2446](https://github.com/zhongyang219/TrafficMonitor/issues/2446)、[#2220](https://github.com/zhongyang219/TrafficMonitor/issues/2220)）、关机被拦等 | 合入了社区精选修复，**更稳、不容易丢配置、不再反复弹窗打扰** |
+| 退出软件后 | — | 1~2 秒内自动恢复系统原样，不修改你的任何系统任务栏合并设置 |
 
-## 下载与版本选择
+## 下载：我该选哪个版本？
 
 请到本仓库的专属页面下载（**别下错成下方原版链接的包**，原版不包含这些 Win11 修复）：
 
 - **最新版本**：https://github.com/decode-bit/TrafficMonitor/releases/latest
 - **历史版本**：https://github.com/decode-bit/TrafficMonitor/releases
 
-打开页面后，在底部附件里二选一：
+打开页面后，按你的需要二选一：
 
-- **Standard 版（`-Standard-x64.zip`）**：可以看 CPU / 显卡 / 硬盘温度，需要管理员权限运行。
-- **Lite 版（`-Lite-x64.zip`）**：不能看温度（网速、CPU、内存、显卡/硬盘占用和 CPU 频率都有），**不用管理员权限，不含温度驱动，一般不会被杀毒软件误报**。不需要看温度的话，直接下这版更省心。
+- **只需要看网速、CPU、内存、显卡/硬盘占用和 CPU 频率（不看温度）** → 选 **`Lite` 版**（`-Lite-x64.zip`）：不用管理员权限，不含温度驱动，**可避免杀毒软件 / Windows Defender 误报**（原项目 [#2156](https://github.com/zhongyang219/TrafficMonitor/issues/2156)、[#2151](https://github.com/zhongyang219/TrafficMonitor/issues/2151)、[#2170](https://github.com/zhongyang219/TrafficMonitor/issues/2170)），最省心。
+- **需要看 CPU / 显卡 / 硬盘温度** → 选 **`Standard` 版**（`-Standard-x64.zip`）：包含完整温度监控，需要管理员权限运行。
 
-## 怎么安装和升级
+## 怎么安装和升级？
 
-1. **全新安装**：把压缩包整个解压到任意文件夹，保证 `TrafficMonitor.exe` 和 `TMTaskbarReserve.dll` 待在同一个文件夹里，运行后右键开启「显示任务栏窗口」就行。
-2. **覆盖升级**：
-   - 先**彻底退出**旧版 TrafficMonitor（右键托盘图标 → 退出）。
-   - 去任务管理器**重启一次「Windows 资源管理器」**（避免旧版 `TMTaskbarReserve.dll` 正被系统占用，覆盖时提示文件正在使用）。
-   - 把新压缩包里的文件复制进去覆盖（Standard 版记得把 `OpenHardwareMonitorApi.dll` 也一起覆盖），保留你自己的 `config.ini` 和皮肤文件夹不动，再重新打开即可。
+- **第一次用**：整包解压到任意文件夹，让 `TrafficMonitor.exe` 和 `TMTaskbarReserve.dll` 待在一起，双击打开，右键开启「显示任务栏窗口」就行。
+- **从旧版覆盖升级**：
+  1. 先**彻底退出**正在运行的旧版 TrafficMonitor（右键托盘图标 → 退出）。
+  2. 打开任务管理器，找到「**Windows 资源管理器**」右键点一次「**重新启动**」（不然旧版 `TMTaskbarReserve.dll` 仍被系统占着，复制新文件时会提示无法覆盖）。
+  3. 把新包里的文件覆盖进去（Standard 版记得把 `OpenHardwareMonitorApi.dll` 也一起覆盖），你原来的 `config.ini` 和皮肤文件夹保留不动，再重新打开即可。
 
-## 想临时关掉任务栏避让？
+## 怎么临时关掉任务栏避让？
 
-彻底退出 TrafficMonitor 后，打开 `config.ini`，在 `[config]` 下面加上这一行并保存，再重新打开就行：
+彻底退出软件后，打开 `config.ini`，在 `[config]` 下面加上这一行并保存，再重新打开就行：
 
 ```ini
 [config]
@@ -64,9 +68,9 @@ win11_slot_reserve = 0
 
 ## 更新日志与说明
 
-- 详细改动记录见 [更新日志](./UpdateLog/update_log.md) 和 [Releases 页面](https://github.com/decode-bit/TrafficMonitor/releases)。
-- 反馈问题或提建议请到 [Issues](https://github.com/decode-bit/TrafficMonitor/issues)。
-- 本仓库为社区维护分支，原版版权与荣誉归原作者 `zhongyang219` 及贡献者所有。新版安装包通过 GitHub Actions [`.github/workflows/build-avoid.yml`](.github/workflows/build-avoid.yml) 手动触发编译并发布（不会在每次提交后自动发版）。
+- 每个版本的具体变化见 [更新日志](./UpdateLog/update_log.md) 和 [Releases 页面](https://github.com/decode-bit/TrafficMonitor/releases)。
+- 遇到问题欢迎到 [Issues](https://github.com/decode-bit/TrafficMonitor/issues) 反馈。
+- 本仓库为社区维护分支，原版版权归原作者 `zhongyang219` 及贡献者所有；新版通过 [`.github/workflows/build-avoid.yml`](.github/workflows/build-avoid.yml) 手动触发编译发布。
 
 ---
 

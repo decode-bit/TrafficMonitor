@@ -243,7 +243,7 @@ jobs:
           $tag = $env:RELEASE_TAG
           $prevTag = $env:PREV_TAG
           if (-not $tag) { Write-Error "RELEASE_TAG is empty"; exit 1 }
-          $title = ($tag -replace "^v", "V") + " (Win11 任务栏原生槽位预留版)"
+          $title = ($tag -replace "^v", "V") + " (Win11 增强修复版)"
 
           $lines = New-Object System.Collections.Generic.List[string]
           if ($prevTag) {
