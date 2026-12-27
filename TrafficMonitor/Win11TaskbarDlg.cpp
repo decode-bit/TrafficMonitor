@@ -179,7 +179,7 @@ void CWin11TaskbarDlg::AdjustTaskbarWndPos(bool force_adjust)
                 startScreenLeft = (m_rcStart.Width() > 0) ? (m_rcTaskbar.left + m_rcStart.left) : 0;
             if (startScreenLeft > 0)
             {
-                relLeft = (startScreenLeft - m_rcTaskbar.left) - m_window_width - 2;
+                relLeft = (startScreenLeft - m_rcTaskbar.left) - m_window_width - dpiOnTaskbar(8);
                 if (relLeft < minRelLeft)
                     relLeft = minRelLeft;
             }
