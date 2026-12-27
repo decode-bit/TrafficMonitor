@@ -390,6 +390,7 @@ struct GeneralSettingData
 
     std::wstring hard_disk_name;        //要监控的硬盘名称
     std::wstring cpu_core_name;         //要监控的CPU核心的名称
+    std::wstring gpu_adapter;           //要监控的显卡标识（空表示自动选择专用显存最大的显卡）
 
     unsigned int hardware_monitor_item{};   //要监控哪些硬件
     bool IsHardwareEnable(HardwareItem item_type) const

@@ -827,6 +827,8 @@
     <ClInclude Include="PdhHardwareQuery\CPUUsage.h" />
     <ClInclude Include="PdhHardwareQuery\CpuFreq.h" />
     <ClInclude Include="PdhHardwareQuery\GpuUsage.h" />
+    <ClInclude Include="PdhHardwareQuery\GpuSelection.h" />
+    <ClInclude Include="PdhHardwareQuery\GpuMemory.h" />
     <ClInclude Include="PdhHardwareQuery\DiskUsage.h" />
     <ClInclude Include="PdhHardwareQuery\PdhQuery.h" />
     <ClInclude Include="PictureStatic.h" />
@@ -928,6 +930,7 @@
     <ClCompile Include="PdhHardwareQuery\CPUUsage.cpp" />
     <ClCompile Include="PdhHardwareQuery\CpuFreq.cpp" />
     <ClCompile Include="PdhHardwareQuery\GpuUsage.cpp" />
+    <ClCompile Include="PdhHardwareQuery\GpuMemory.cpp" />
     <ClCompile Include="PdhHardwareQuery\DiskUsage.cpp" />
     <ClCompile Include="PdhHardwareQuery\PdhQuery.cpp" />
     <ClCompile Include="PictureStatic.cpp" />

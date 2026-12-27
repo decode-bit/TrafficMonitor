@@ -18,6 +18,11 @@ CommonDisplayItem::CommonDisplayItem(IPluginItem* item)
 
 bool CommonDisplayItem::operator<(const CommonDisplayItem& item) const
 {
+    // Existing configurations store colors and item order by position, including plugins.
+    const bool appended = !is_plugin && item_type >= TDI_GPU_MEMORY;
+    const bool other_appended = !item.is_plugin && item.item_type >= TDI_GPU_MEMORY;
+    if (appended != other_appended)
+        return other_appended;
     if (is_plugin && !item.is_plugin)
         return false;
     else if (!is_plugin && item.is_plugin)
@@ -79,6 +84,8 @@ CString CommonDisplayItem::GetItemName() const
         case TDI_HDD_USAGE: return CCommon::LoadText(IDS_HDD_USAGE);
         case TDI_CPU_FREQ: return CCommon::LoadText(IDS_CPU_FREQ);
         case TDI_TODAY_TRAFFIC: return CCommon::LoadText(IDS_TRAFFIC_USED);
+        case TDI_GPU_MEMORY: return CCommon::LoadText(L"TXT_VRAM");
+        case TDI_GPU_MEMORY_PERCENT: return CCommon::LoadText(L"TXT_VRAM_PERCENT");
         default:
             ASSERT(false);
             break;
@@ -116,6 +123,10 @@ std::wstring CommonDisplayItem::DefaultString(bool is_main_window) const
             break;
         case TDI_TODAY_TRAFFIC:
             default_text = CCommon::LoadText(IDS_TRAFFIC_USED, _T(": "));
+            break;
+        case TDI_GPU_MEMORY:
+        case TDI_GPU_MEMORY_PERCENT:
+            default_text = L"VRAM: ";
             break;
         case TDI_CPU:
             default_text = _T("CPU: ");
@@ -176,6 +187,8 @@ const wchar_t* CommonDisplayItem::GetItemIniKeyName() const
         case TDI_TOTAL_SPEED: return L"total_speed_string";
         case TDI_CPU_FREQ: return L"cpu_freq_string";
         case TDI_TODAY_TRAFFIC: return L"today_traffic_string";
+        case TDI_GPU_MEMORY: return L"gpu_memory_string";
+        case TDI_GPU_MEMORY_PERCENT: return L"gpu_memory_percent_string";
         }
         ASSERT(FALSE);
         return L"";
@@ -268,6 +281,21 @@ CString CommonDisplayItem::GetItemValueText(bool is_main_window) const
         case TDI_TODAY_TRAFFIC:
             str_value = CCommon::KBytesToString((theApp.m_today_up_traffic + theApp.m_today_down_traffic) / 1024u);
             break;
+        //显存
+        case TDI_GPU_MEMORY:
+            if (theApp.m_vram.valid)
+                str_value.Format(L"%.2f/%.2f%sGiB", theApp.m_vram.used / 1073741824.0,
+                    theApp.m_vram.total / 1073741824.0, cfg_data->separate_value_unit_with_space ? L" " : L"");
+            else
+                str_value = L"--";
+            break;
+        //显存占用率
+        case TDI_GPU_MEMORY_PERCENT:
+            if (theApp.m_vram.valid)
+                str_value = CCommon::UsageToString(theApp.m_vram.Percent(), *cfg_data);
+            else
+                str_value = L"--";
+            break;
         default:
             break;
         }
@@ -298,6 +326,12 @@ CString CommonDisplayItem::GetItemValueSampleText(bool is_main_window) const
             break;
         case TDI_TODAY_TRAFFIC:
             sample_str = _T("100 MB");
+            break;
+        case TDI_GPU_MEMORY:
+            sample_str = L"3.25/8.00 GiB";
+            break;
+        case TDI_GPU_MEMORY_PERCENT:
+            sample_str = L"41 %";
             break;
         case TDI_CPU:
             sample_str = _T("50 %");
@@ -355,6 +389,7 @@ CString CommonDisplayItem::GetItemValueSampleText(bool is_main_window) const
         case TDI_MEMORY:
         case TDI_GPU_USAGE:
         case TDI_HDD_USAGE:
+        case TDI_GPU_MEMORY_PERCENT:
         {
             const auto& cfg = theApp.m_taskbar_data;
             if (item_type == TDI_MEMORY && (cfg.memory_display == MemoryDisplay::MEMORY_USED || cfg.memory_display == MemoryDisplay::MEMORY_AVAILABLE))
@@ -411,6 +446,10 @@ CString CommonDisplayItem::GetItemValueSampleText(bool is_main_window) const
             else
                 sample_str = _T("1023.99MB");
         }
+            break;
+        //显存
+        case TDI_GPU_MEMORY:
+            sample_str = theApp.m_taskbar_data.separate_value_unit_with_space ? L"88.88/88.88 GiB" : L"88.88/88.88GiB";
             break;
         }
         return sample_str;

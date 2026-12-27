@@ -194,6 +194,12 @@ CString CTrafficMonitorDlg::GetMouseTipsInfo()
         temp.Format(_T("\r\n%s: %d %%"), CCommon::LoadText(IDS_GPU_USAGE), theApp.m_gpu_usage);
         tip_info += temp;
     }
+    if (theApp.m_vram.valid)
+    {
+        temp.Format(_T("\r\n%s: %s (%d %%)"), CCommon::LoadText(L"TXT_VRAM").GetString(),
+            CommonDisplayItem(TDI_GPU_MEMORY).GetItemValueText(true).GetString(), theApp.m_vram.Percent());
+        tip_info += temp;
+    }
 #ifndef WITHOUT_TEMPERATURE
     if (IsTemperatureNeeded())
     {
@@ -689,6 +695,10 @@ void CTrafficMonitorDlg::UpdateNotifyIconTip()
     strTip += CCommon::StringFormat(_T("\r\n<%1%>: <%2%>/s"), { CCommon::LoadText(IDS_DOWNLOAD), in_speed });
     strTip += CCommon::StringFormat(_T("\r\nCPU: <%1%> %"), { theApp.m_cpu_usage });
     strTip += CCommon::StringFormat(_T("\r\n<%1%>: <%2%> %"), { CCommon::LoadText(IDS_MEMORY), theApp.m_memory_usage });
+    if (theApp.m_vram.valid)
+    {
+        strTip += CCommon::StringFormat(_T("\r\n<%1%>: <%2%>"), { CCommon::LoadText(L"TXT_VRAM"), CommonDisplayItem(TDI_GPU_MEMORY).GetItemValueText(true) });
+    }
     if (IsTemperatureNeeded())
     {
         if (theApp.m_general_data.IsHardwareEnable(HI_GPU) && theApp.m_gpu_usage >= 0)
@@ -811,7 +821,12 @@ void CTrafficMonitorDlg::ApplySettings(COptionsDlg& optionsDlg)
 
     theApp.m_main_wnd_data = optionsDlg.m_tab1_dlg.m_data;
     theApp.m_taskbar_data = optionsDlg.m_tab2_dlg.m_data;
-    theApp.m_general_data = optionsDlg.m_tab3_dlg.m_data;
+    {
+        CSingleLock sync(&theApp.m_minitor_lib_critical, TRUE);
+        if (theApp.m_general_data.gpu_adapter != optionsDlg.m_tab3_dlg.m_data.gpu_adapter)
+            theApp.m_vram = {};
+        theApp.m_general_data = optionsDlg.m_tab3_dlg.m_data;
+    }
     theApp.SendSettingsToPlugin();
 
     CGeneralSettingsDlg::CheckTaskbarDisplayItem();
@@ -1509,9 +1524,19 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
         cpu_freq_acquired = true;
     //}
 
-    //获取GPU利用率
-    if (lite_version || !theApp.m_general_data.IsHardwareEnable(HI_GPU))
-        m_gpu_usage_helper.GetGpuUsage(gpu_usage);
+    //获取GPU利用率与显存
+    std::wstring gpu_preference;
+    {
+        CSingleLock sync(&theApp.m_minitor_lib_critical, TRUE);
+        gpu_preference = theApp.m_general_data.gpu_adapter;
+    }
+    auto vram = m_gpu_memory.Sample(gpu_preference);
+    const auto* adapter = m_gpu_memory.Selected();
+    if (!gpu_preference.empty() || lite_version || !theApp.m_general_data.IsHardwareEnable(HI_GPU))
+    {
+        if (adapter || gpu_preference.empty())
+            m_gpu_usage_helper.GetGpuUsage(gpu_usage, adapter ? &adapter->luid : nullptr);
+    }
 
     //获取硬盘利用率
     if (lite_version /*|| is_arm64ec*/ || !theApp.m_general_data.IsHardwareEnable(HI_HDD))
@@ -1564,7 +1589,7 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
     {
         gpu_temperature = theApp.m_pMonitor->GpuTemperature();
         main_board_temperature = theApp.m_pMonitor->MainboardTemperature();
-        if (theApp.m_general_data.IsHardwareEnable(HI_GPU))
+        if (gpu_preference.empty() && theApp.m_general_data.IsHardwareEnable(HI_GPU))
             gpu_usage = theApp.m_pMonitor->GpuUsage();
         if (!cpu_freq_acquired)
             cpu_freq = theApp.m_pMonitor->CpuFreq();
@@ -1622,6 +1647,10 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
     theApp.m_main_board_temperature = main_board_temperature;
 #endif
     theApp.m_cpu_freq = cpu_freq;
+    {
+        CSingleLock sync(&m_vram_lock, TRUE);
+        m_pending_vram = std::move(vram);
+    }
     theApp.m_gpu_usage = gpu_usage;
     theApp.m_hdd_usage = hdd_usage;
 
@@ -2990,6 +3019,11 @@ afx_msg LRESULT CTrafficMonitorDlg::OnTaskbarWndClosed(WPARAM wParam, LPARAM lPa
 
 afx_msg LRESULT CTrafficMonitorDlg::OnMonitorInfoUpdated(WPARAM wParam, LPARAM lParam)
 {
+    {
+        CSingleLock sync(&m_vram_lock, TRUE);
+        if (m_pending_vram.preference == theApp.m_general_data.gpu_adapter)
+            theApp.m_vram = m_pending_vram;
+    }
     Invalidate(FALSE);      //刷新窗口信息
 
     //更新鼠标提示

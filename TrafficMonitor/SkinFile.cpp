@@ -754,6 +754,12 @@ string CSkinFile::GetDisplayItemXmlNodeName(DisplayItem display_item)
     case TDI_TODAY_TRAFFIC:
         return "today_traffic";
         break;
+    case TDI_GPU_MEMORY:
+        return "gpu_memory";
+        break;
+    case TDI_GPU_MEMORY_PERCENT:
+        return "gpu_memory_percent";
+        break;
     case TDI_CPU:
         return "cpu";
         break;

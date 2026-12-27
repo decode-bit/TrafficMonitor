@@ -237,13 +237,18 @@ void CTaskBarDlg::DrawDisplayItem(IDrawCommon& drawer, DisplayItem type, CRect r
     }
 
     // 绘制状态条
-    if (type == TDI_CPU || type == TDI_MEMORY || type == TDI_GPU_USAGE || type == TDI_CPU_TEMP
+    if (type == TDI_GPU_MEMORY || type == TDI_GPU_MEMORY_PERCENT
+        || type == TDI_CPU || type == TDI_MEMORY || type == TDI_GPU_USAGE || type == TDI_CPU_TEMP
         || type == TDI_GPU_TEMP || type == TDI_HDD_TEMP || type == TDI_MAIN_BOARD_TEMP || type == TDI_HDD_USAGE
         || type == TDI_UP || type == TDI_DOWN || type == TDI_TOTAL_SPEED/* ||type==TDI_CPU_FREQ*/)
     {
         int figure_value{};
         switch (type)
         {
+        case TDI_GPU_MEMORY:
+        case TDI_GPU_MEMORY_PERCENT:
+            figure_value = theApp.m_vram.Percent();
+            break;
         case TDI_CPU:
             figure_value = theApp.m_cpu_usage;
             break;
@@ -689,6 +694,12 @@ CString CTaskBarDlg::GetMouseTipsInfo()
     if (!IsItemShow(TDI_GPU_USAGE) && theApp.m_gpu_usage >= 0)
     {
         temp.Format(_T("\r\n%s: %d %%"), CCommon::LoadText(IDS_GPU_USAGE), theApp.m_gpu_usage);
+        tip_info += temp;
+    }
+    if (theApp.m_vram.valid)
+    {
+        temp.Format(_T("\r\n%s: %s (%d %%)"), CCommon::LoadText(L"TXT_VRAM").GetString(),
+            CommonDisplayItem(TDI_GPU_MEMORY).GetItemValueText(false).GetString(), theApp.m_vram.Percent());
         tip_info += temp;
     }
 

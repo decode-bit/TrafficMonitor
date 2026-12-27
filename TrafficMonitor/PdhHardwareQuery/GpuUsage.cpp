@@ -13,7 +13,7 @@ CPdhGPUUsage::~CPdhGPUUsage()
 {
 }
 
-bool CPdhGPUUsage::GetGpuUsage(int& usage)
+bool CPdhGPUUsage::GetGpuUsage(int& usage, const std::uint64_t* luid)
 {
     if (isInitialized)
     {
@@ -26,6 +26,8 @@ bool CPdhGPUUsage::GetGpuUsage(int& usage)
                 std::map<std::wstring, double> gpu_usage_map;
                 for (const auto& item : valueItems)
                 {
+                    if (luid && !GpuSelection::Matches(item.name, *luid))
+                        continue;
                     std::wstring item_name = item.name;
                     size_t index = item.name.rfind(L'_');
                     if (index != std::wstring::npos)
@@ -33,6 +35,8 @@ bool CPdhGPUUsage::GetGpuUsage(int& usage)
                     gpu_usage_map[item_name] += item.value;
                 }
                 //查找所有类型中最大的值作为总利用率（同Windows任务管理器的处理）
+                if (gpu_usage_map.empty())
+                    return false;
                 double max_value = 0;
                 for (const auto& item : gpu_usage_map)
                 {

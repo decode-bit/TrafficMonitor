@@ -57,6 +57,7 @@ void CGeneralSettingsDlg::SetControlMouseWheelEnable(bool enable)
     m_mbd_temp_tip_edit.SetMouseWheelEnable(enable);
     m_hard_disk_combo.SetMouseWheelEnable(enable);
     m_select_cpu_combo.SetMouseWheelEnable(enable);
+    m_gpu_combo.SetMouseWheelEnable(enable);
 }
 
 void CGeneralSettingsDlg::OnSettingsApplied()
@@ -115,6 +116,8 @@ bool CGeneralSettingsDlg::InitializeControls()
         { CtrlTextInfo::C0, IDC_SELECT_HARD_DISK_COMBO },
         { CtrlTextInfo::L1, IDC_SELECT_CPU_STATIC },
         { CtrlTextInfo::C0, IDC_SELECT_CPU_COMBO },
+        { CtrlTextInfo::L1, IDC_SELECT_GPU_STATIC },
+        { CtrlTextInfo::C0, IDC_GPU_ADAPTER },
     });
 
     RepositionTextBasedControls({
@@ -194,6 +197,7 @@ void CGeneralSettingsDlg::DoDataExchange(CDataExchange* pDX)
     DDX_Control(pDX, IDC_MBD_TEMP_TIP_EDIT, m_mbd_temp_tip_edit);
     DDX_Control(pDX, IDC_SELECT_HARD_DISK_COMBO, m_hard_disk_combo);
     DDX_Control(pDX, IDC_SELECT_CPU_COMBO, m_select_cpu_combo);
+    DDX_Control(pDX, IDC_GPU_ADAPTER, m_gpu_combo);
     DDX_Control(pDX, IDC_PLUGIN_MANAGE_BUTTON, m_plugin_manager_btn);
     DDX_Control(pDX, IDC_SELECT_CONNECTIONS_BUTTON, m_select_connection_btn);
 }
@@ -243,6 +247,7 @@ BEGIN_MESSAGE_MAP(CGeneralSettingsDlg, CTabDlg)
     ON_BN_CLICKED(IDC_HDD_CHECK, &CGeneralSettingsDlg::OnBnClickedHddCheck)
     ON_BN_CLICKED(IDC_MBD_CHECK, &CGeneralSettingsDlg::OnBnClickedMbdCheck)
     ON_CBN_SELCHANGE(IDC_SELECT_CPU_COMBO, &CGeneralSettingsDlg::OnCbnSelchangeSelectCpuCombo)
+    ON_CBN_SELCHANGE(IDC_GPU_ADAPTER, &CGeneralSettingsDlg::OnCbnSelchangeGpuAdapterCombo)
     ON_BN_CLICKED(IDC_PLUGIN_MANAGE_BUTTON, &CGeneralSettingsDlg::OnBnClickedPluginManageButton)
     ON_BN_CLICKED(IDC_SHOW_NOTIFY_ICON_CHECK, &CGeneralSettingsDlg::OnBnClickedShowNotifyIconCheck)
     ON_BN_CLICKED(IDC_SELECT_CONNECTIONS_BUTTON, &CGeneralSettingsDlg::OnBnClickedSelectConnectionsButton)
@@ -453,6 +458,23 @@ BOOL CGeneralSettingsDlg::OnInitDialog()
 
     m_plugin_manager_btn.SetIcon(theApp.GetMenuIcon(IDI_PLUGINS));
     m_select_connection_btn.SetIcon(theApp.GetMenuIcon(IDI_CONNECTION));
+
+    m_gpu_combo.AddString(CCommon::LoadText(IDS_AUTO));
+    m_gpu_keys.push_back(L"");
+    int gpu_selected = 0;
+    for (const auto& adapter : CGpuMemory::Enumerate())
+    {
+        const int index = m_gpu_combo.AddString(adapter.name.c_str());
+        m_gpu_keys.push_back(adapter.key);
+        if (m_data.gpu_adapter == adapter.key)
+            gpu_selected = index;
+    }
+    if (!m_data.gpu_adapter.empty() && gpu_selected == 0)
+    {
+        gpu_selected = m_gpu_combo.AddString(CCommon::LoadText(L"TXT_GPU_DISCONNECTED"));
+        m_gpu_keys.push_back(m_data.gpu_adapter);
+    }
+    m_gpu_combo.SetCurSel(gpu_selected);
 
     return TRUE;  // return TRUE unless you set the focus to a control
                   // 异常: OCX 属性页应返回 FALSE
@@ -785,6 +807,14 @@ void CGeneralSettingsDlg::OnCbnSelchangeSelectCpuCombo()
     CString cpu_core_name;
     m_select_cpu_combo.GetWindowText(cpu_core_name);
     m_data.cpu_core_name = cpu_core_name.GetString();
+}
+
+
+void CGeneralSettingsDlg::OnCbnSelchangeGpuAdapterCombo()
+{
+    const int sel = m_gpu_combo.GetCurSel();
+    if (sel >= 0 && static_cast<size_t>(sel) < m_gpu_keys.size())
+        m_data.gpu_adapter = m_gpu_keys[sel];
 }
 
 
