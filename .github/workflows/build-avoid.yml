@@ -2,12 +2,6 @@ name: Build Avoid-Overlap Fork
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ master ]
-    paths:
-      - 'TrafficMonitor/**'
-      - 'TMTaskbarReserve/**'
-      - 'OpenHardwareMonitorApi/**'
 
 permissions:
   contents: write

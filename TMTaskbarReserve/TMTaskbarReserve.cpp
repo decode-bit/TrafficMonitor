@@ -557,8 +557,11 @@ namespace {
         std::shared_ptr<Controls::TextBlock> nativeTipText;          // 仅 UI 线程读写
         ElementTheme lastNativeTipTheme = ElementTheme::Default;     // 仅 UI 线程读写
         bool nativeTipOpen = false;                 // 仅 UI 线程读写
+        bool nativeTipClosing = false;              // 仅 UI 线程读写：正在播放淡出动画
+        uint64_t nativeTipAnimGen = 0;              // 仅 UI 线程读写：动画代号（快速重悬停取消旧关闭回调）
         std::wstring lastNativeTipText;             // 仅 UI 线程读写
         RECT lastNativeTipAnchor{};                 // 仅 UI 线程读写
+        std::atomic<bool> nativeTipOpenAtomic{false}; // 跨线程只读：Popup 打开期间跳过 UIA 扫描防遮蔽误判
         std::atomic<bool> nativeTipFailed{false};   // 跨线程只读：创建/打开原生 Popup 抛异常后自动退回 Win32 兜底
         std::atomic<bool> eventHookActive{false};   // 事件订阅是否有效（跨线程只读检查）
         std::atomic<bool> layoutDirty{false};       // LayoutUpdated 置位，由 worker 唤醒消费并先查 UIA 再投递 ApplyTask
@@ -1215,14 +1218,8 @@ namespace {
                         outHasStart = foundStart;
                         outStartLeft = startLeft;
                         ok = true;
-                    } else {
-                        // 完全没有按钮时视为占宽为 0（既不触发拥挤，也允许安全退回纯原生）
-                        outMinLeft = static_cast<double>(rcTray.right);
-                        outMaxRight = static_cast<double>(rcTray.left);
-                        outHasStart = false;
-                        outStartLeft = 0.0;
-                        ok = true;
                     }
+                    // cnt == 0（连 StartButton 都未查到）视为弹窗/浮层瞬时遮蔽 UIA 树，保持 ok = false 以沿用上次合法边界缓存
                 }
             }
         } catch (...) { ok = false; }
@@ -1466,6 +1463,8 @@ namespace {
     // 仅在 UI 线程调用：关闭并释放原生 XAML ToolTip Popup
     static void CloseNativeToolTipOnUiThread(const std::shared_ptr<BarState>& bar) {
         if (!bar) return;
+        ++bar->nativeTipAnimGen;
+        bar->nativeTipClosing = false;
         if (bar->nativeTipPopup && *(bar->nativeTipPopup)) {
             try { bar->nativeTipPopup->IsOpen(false); } catch (...) {}
             try { bar->nativeTipPopup->Child(nullptr); } catch (...) {}
@@ -1475,6 +1474,7 @@ namespace {
         bar->nativeTipText = nullptr;
         bar->lastNativeTipTheme = ElementTheme::Default;
         bar->nativeTipOpen = false;
+        bar->nativeTipOpenAtomic.store(false);
         bar->lastNativeTipText.clear();
         bar->lastNativeTipAnchor = RECT{};
     }
@@ -1495,6 +1495,7 @@ namespace {
 
     // ---------------- Win11 HostBackdrop Acrylic Composition Effect Interop (零额外链接库) ----------------
     constexpr GUID kClsidD2D1GaussianBlur = {0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};
+    constexpr GUID kClsidD2D1Saturation   = {0x5cb2d9cf, 0x327d, 0x459f, {0xa0, 0xce, 0x40, 0xc0, 0xb2, 0x08, 0x6b, 0xf7}};
     constexpr GUID kClsidD2D1Composite    = {0x48fc9f51, 0xf6ac, 0x48f1, {0x8b, 0x58, 0x3b, 0x28, 0xac, 0x46, 0xf7, 0x6d}};
 
     enum GraphicsEffectPropMappingLocal : int { GEPM_Unknown = 0, GEPM_Direct = 1 };
@@ -1584,26 +1585,33 @@ namespace {
                 auto blur = winrt::make_self<D2D1EffectNode>(
                     kClsidD2D1GaussianBlur, L"BackdropBlur",
                     std::vector<IPropVal>{
-                        PV::CreateSingle(30.0f).as<IPropVal>(),
-                        PV::CreateUInt32(1u).as<IPropVal>(),   // D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
-                        PV::CreateUInt32(1u).as<IPropVal>()    // D2D1_BORDER_MODE_HARD
+                        PV::CreateSingle(14.0f).as<IPropVal>(),  // 14 DIP (28px @ 200% DPI): crisp frosted bokeh without washing out
+                        PV::CreateUInt32(1u).as<IPropVal>(),     // D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
+                        PV::CreateUInt32(1u).as<IPropVal>()      // D2D1_BORDER_MODE_HARD
                     },
                     std::vector<ISrc>{ SrcParam(L"backdrop") });
+
+                auto sat = winrt::make_self<D2D1EffectNode>(
+                    kClsidD2D1Saturation, L"BackdropSaturation",
+                    std::vector<IPropVal>{
+                        PV::CreateSingle(1.35f).as<IPropVal>()   // D2D1_SATURATION_PROP_SATURATION: Win11 Acrylic chroma lift
+                    },
+                    std::vector<ISrc>{ blur.as<ISrc>() });
 
                 auto comp = winrt::make_self<D2D1EffectNode>(
                     kClsidD2D1Composite, L"TintComposite",
                     std::vector<IPropVal>{
-                        PV::CreateUInt32(0u).as<IPropVal>()    // D2D1_COMPOSITE_MODE_SOURCE_OVER
+                        PV::CreateUInt32(0u).as<IPropVal>()      // D2D1_COMPOSITE_MODE_SOURCE_OVER
                     },
-                    std::vector<ISrc>{ blur.as<ISrc>(), SrcParam(L"tintColor") });
+                    std::vector<ISrc>{ sat.as<ISrc>(), SrcParam(L"tintColor") });
 
                 auto factory = compositor.CreateEffectFactory(comp.as<IEffect>());
                 auto brush = factory.CreateBrush();
                 brush.SetSourceParameter(L"backdrop", compositor.CreateHostBackdropBrush());
 
                 auto tintCol = isLight
-                    ? winrt::Windows::UI::Color{204, 249, 249, 249}
-                    : winrt::Windows::UI::Color{199, 49, 49, 49};
+                    ? winrt::Windows::UI::Color{184, 248, 248, 250}
+                    : winrt::Windows::UI::Color{174, 44, 44, 46};
                 brush.SetSourceParameter(L"tintColor", compositor.CreateColorBrush(tintCol));
 
                 CompositionBrush(brush);
@@ -1750,10 +1758,67 @@ namespace {
         void Run() override {
             if (!bar) return;
             if (!show || text.empty() || !frame || !*frame) {
-                if (bar->nativeTipPopup && *(bar->nativeTipPopup)) {
-                    try { bar->nativeTipPopup->IsOpen(false); } catch (...) {}
+                if (!bar->nativeTipPopup || !*(bar->nativeTipPopup)) {
+                    bar->nativeTipClosing = false;
+                    bar->nativeTipOpen = false;
+                    bar->nativeTipOpenAtomic.store(false);
+                    return;
                 }
-                bar->nativeTipOpen = false;
+                if (!frame || !*frame) {
+                    CloseNativeToolTipOnUiThread(bar);
+                    return;
+                }
+                try {
+                    if (!bar->nativeTipPopup->IsOpen()) {
+                        bar->nativeTipClosing = false;
+                        bar->nativeTipOpen = false;
+                        bar->nativeTipOpenAtomic.store(false);
+                        return;
+                    }
+                    if (bar->nativeTipClosing) return;
+
+                    bar->nativeTipClosing = true;
+                    uint64_t myGen = ++bar->nativeTipAnimGen;
+
+                    winrt::Windows::UI::Composition::Visual vis{ nullptr };
+                    winrt::Windows::UI::Composition::Compositor comp{ nullptr };
+                    if (bar->nativeTipBorder && *(bar->nativeTipBorder)) {
+                        vis = Hosting::ElementCompositionPreview::GetElementVisual(*bar->nativeTipBorder);
+                        if (vis) comp = vis.Compositor();
+                    }
+                    if (vis && comp) {
+                        auto batch = comp.CreateScopedBatch(winrt::Windows::UI::Composition::CompositionBatchTypes::Animation);
+                        auto anim = comp.CreateScalarKeyFrameAnimation();
+                        auto ease = comp.CreateCubicBezierEasingFunction({0.0f, 0.0f}, {1.0f, 1.0f});
+                        anim.InsertKeyFrame(1.0f, 0.0f, ease);
+                        anim.Duration(std::chrono::milliseconds(100));
+                        vis.StartAnimation(L"Opacity", anim);
+                        batch.End();
+                        std::weak_ptr<BarState> weakBar = bar;
+                        batch.Completed([weakBar, myGen](winrt::Windows::Foundation::IInspectable const&, winrt::Windows::UI::Composition::CompositionBatchCompletedEventArgs const&) {
+                            if (auto sb = weakBar.lock()) {
+                                if (sb->nativeTipAnimGen == myGen) {
+                                    if (sb->nativeTipPopup && *(sb->nativeTipPopup)) {
+                                        try { sb->nativeTipPopup->IsOpen(false); } catch (...) {}
+                                    }
+                                    sb->nativeTipClosing = false;
+                                    sb->nativeTipOpen = false;
+                                    sb->nativeTipOpenAtomic.store(false);
+                                }
+                            }
+                        });
+                    } else {
+                        bar->nativeTipPopup->IsOpen(false);
+                        bar->nativeTipClosing = false;
+                        bar->nativeTipOpen = false;
+                        bar->nativeTipOpenAtomic.store(false);
+                    }
+                } catch (...) {
+                    try { bar->nativeTipPopup->IsOpen(false); } catch (...) {}
+                    bar->nativeTipClosing = false;
+                    bar->nativeTipOpen = false;
+                    bar->nativeTipOpenAtomic.store(false);
+                }
                 return;
             }
             try {
@@ -1787,6 +1852,12 @@ namespace {
                     popup.IsHitTestVisible(false);
                     popup.Child(border);
 
+                    try {
+                        Automation::AutomationProperties::SetAccessibilityView(tb, Automation::Peers::AccessibilityView::Raw);
+                        Automation::AutomationProperties::SetAccessibilityView(border, Automation::Peers::AccessibilityView::Raw);
+                        Automation::AutomationProperties::SetAccessibilityView(popup, Automation::Peers::AccessibilityView::Raw);
+                    } catch (...) {}
+
                     bar->nativeTipPopup = std::make_shared<Controls::Primitives::Popup>(popup);
                     bar->nativeTipBorder = std::make_shared<Controls::Border>(border);
                     bar->nativeTipText = std::make_shared<Controls::TextBlock>(tb);
@@ -1800,6 +1871,10 @@ namespace {
                         bar->lastNativeTipTheme = curTheme;
                     }
                 }
+
+                ++bar->nativeTipAnimGen;
+                bool wasClosing = bar->nativeTipClosing;
+                bar->nativeTipClosing = false;
 
                 bool isOpenNow = bar->nativeTipPopup->IsOpen();
                 if (text != bar->lastNativeTipText || !isOpenNow) {
@@ -1831,8 +1906,43 @@ namespace {
                 bar->nativeTipPopup->VerticalOffset(vert);
                 bar->lastNativeTipAnchor = anchorRect;
 
+                winrt::Windows::UI::Composition::Visual vis{ nullptr };
+                winrt::Windows::UI::Composition::Compositor comp{ nullptr };
+                try {
+                    vis = Hosting::ElementCompositionPreview::GetElementVisual(*bar->nativeTipBorder);
+                    if (vis) comp = vis.Compositor();
+                } catch (...) {}
+
                 if (!isOpenNow) {
+                    if (vis) {
+                        try { vis.Opacity(0.0f); } catch (...) {}
+                    }
+                    bar->nativeTipOpenAtomic.store(true);
                     bar->nativeTipPopup->IsOpen(true);
+                    if (vis && comp) {
+                        try {
+                            auto anim = comp.CreateScalarKeyFrameAnimation();
+                            auto ease = comp.CreateCubicBezierEasingFunction({0.0f, 0.0f}, {0.0f, 1.0f});
+                            anim.InsertKeyFrame(0.0f, 0.0f);
+                            anim.InsertKeyFrame(1.0f, 1.0f, ease);
+                            anim.Duration(std::chrono::milliseconds(110));
+                            vis.StartAnimation(L"Opacity", anim);
+                        } catch (...) {
+                            try { vis.Opacity(1.0f); } catch (...) {}
+                        }
+                    } else if (vis) {
+                        try { vis.Opacity(1.0f); } catch (...) {}
+                    }
+                } else if (wasClosing && vis && comp) {
+                    try {
+                        auto anim = comp.CreateScalarKeyFrameAnimation();
+                        auto ease = comp.CreateCubicBezierEasingFunction({0.0f, 0.0f}, {0.0f, 1.0f});
+                        anim.InsertKeyFrame(1.0f, 1.0f, ease);
+                        anim.Duration(std::chrono::milliseconds(80));
+                        vis.StartAnimation(L"Opacity", anim);
+                    } catch (...) {
+                        try { vis.Opacity(1.0f); } catch (...) {}
+                    }
                 }
                 bar->nativeTipOpen = true;
             } catch (...) {
@@ -2227,7 +2337,9 @@ namespace {
                     || bar->lastPostedTrayRect.top != rcTray.top
                     || bar->lastPostedTrayRect.right != rcTray.right
                     || bar->lastPostedTrayRect.bottom != rcTray.bottom;
-                if (bar->cachedSysLeftPx <= 0.0 || trayGeomChanged || nowTick - bar->sysLeftTick >= kSysTrayRefreshMs) {
+                bool tipOpenNow = bar->nativeTipOpenAtomic.load();
+                if ((bar->cachedSysLeftPx <= 0.0 || trayGeomChanged || nowTick - bar->sysLeftTick >= kSysTrayRefreshMs) &&
+                    !(tipOpenNow && bar->cachedSysLeftPx > 0.0)) {
                     double q = QueryTraySystemLeftPx(hTray);
                     if (q > 0.0) bar->cachedSysLeftPx = q;
                     bar->sysLeftTick = nowTick;
@@ -2335,12 +2447,13 @@ namespace {
                 }
 
                 ULONGLONG uiaInterval = bar->eventHookActive.load() ? kIdleUiaFallbackMs : kSteadyCheckMs;
-                bool needBoundsQuery = !bar->hasQueriedBoundsOnce
+                bool needBoundsQuery = !tipOpenNow && (
+                    !bar->hasQueriedBoundsOnce
                     || layoutTriggered
                     || settleDue
                     || inputChanged
                     || neverApplied
-                    || (nowTick - bar->lastBoundsQueryTick >= uiaInterval);
+                    || (nowTick - bar->lastBoundsQueryTick >= uiaInterval));
 
                 // UIA 查询按钮（含开始/搜索/任务视图）左右边界只在 worker 后台线程执行（UI 线程零 UIA 调用，杜绝 COM 重入与死锁）
                 bool boundsChanged = false;
