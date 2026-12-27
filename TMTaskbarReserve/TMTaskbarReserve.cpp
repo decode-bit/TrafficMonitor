@@ -563,6 +563,10 @@ namespace {
         ElementTheme lastNativeTipTheme = ElementTheme::Default;     // 仅 UI 线程读写
         bool nativeTipOpen = false;                 // 仅 UI 线程读写
         bool nativeTipClosing = false;              // 仅 UI 线程读写：正在播放淡出动画
+        HWND nativeTipPopupHwnd = nullptr;          // 仅 UI 线程读写：本 Popup 对应的 Xaml_WindowedPopupClass 句柄
+        winrt::event_token nativeTipOpenedToken{};  // 仅 UI 线程读写：Popup::Opened 事件订阅句柄
+        int nativeTipExpectedCenterX = 0;           // 仅 UI 线程读写：期望弹窗中心 X（物理像素）
+        int nativeTipExpectedBottomY = 0;           // 仅 UI 线程读写：期望弹窗底边 Y（物理像素）
         uint64_t nativeTipAnimGen = 0;              // 仅 UI 线程读写：动画代号（快速重悬停取消旧关闭回调）
         std::wstring lastNativeTipText;             // 仅 UI 线程读写
         RECT lastNativeTipAnchor{};                 // 仅 UI 线程读写
@@ -1471,10 +1475,17 @@ namespace {
         ++bar->nativeTipAnimGen;
         bar->nativeTipClosing = false;
         if (bar->nativeTipPopup && *(bar->nativeTipPopup)) {
+            if (bar->nativeTipOpenedToken.value != 0) {
+                try { bar->nativeTipPopup->Opened(bar->nativeTipOpenedToken); } catch (...) {}
+                bar->nativeTipOpenedToken = winrt::event_token{};
+            }
             try { bar->nativeTipPopup->IsOpen(false); } catch (...) {}
             try { bar->nativeTipPopup->Child(nullptr); } catch (...) {}
         }
         bar->nativeTipPopup = nullptr;
+        bar->nativeTipPopupHwnd = nullptr;
+        bar->nativeTipExpectedCenterX = 0;
+        bar->nativeTipExpectedBottomY = 0;
         bar->nativeTipBorder = nullptr;
         bar->nativeTipNoiseLayer = nullptr;
         bar->nativeTipNoiseBmp = nullptr;
@@ -1794,6 +1805,76 @@ namespace {
         } catch (...) {}
     }
 
+    struct EnumOwnedPopupCtx {
+        HWND hOwner = nullptr;
+        DWORD tid = 0;
+        std::vector<HWND>* out = nullptr;
+    };
+
+    static BOOL CALLBACK EnumOwnedXamlPopupsProc(HWND h, LPARAM lp) {
+        auto* ctx = reinterpret_cast<EnumOwnedPopupCtx*>(lp);
+        if (!ctx || !ctx->out) return FALSE;
+        if (GetWindowThreadProcessId(h, nullptr) != ctx->tid) return TRUE;
+        if (GetWindow(h, GW_OWNER) != ctx->hOwner) return TRUE;
+        wchar_t cls[64]{};
+        if (GetClassNameW(h, cls, 64) > 0 && wcscmp(cls, L"Xaml_WindowedPopupClass") == 0) {
+            ctx->out->push_back(h);
+        }
+        return TRUE;
+    }
+
+    static void CollectOwnedXamlPopups(HWND hOwner, DWORD tid, std::vector<HWND>& out) {
+        out.clear();
+        if (!hOwner) return;
+        EnumOwnedPopupCtx ctx{hOwner, tid, &out};
+        EnumWindows(EnumOwnedXamlPopupsProc, reinterpret_cast<LPARAM>(&ctx));
+    }
+
+    static void PromoteNativeTipPopupTopMost(const std::shared_ptr<BarState>& bar, const std::vector<HWND>* beforeList = nullptr) {
+        if (!bar || !bar->hTray || !IsWindow(bar->hTray)) return;
+        if (bar->nativeTipPopupHwnd &&
+            (!IsWindow(bar->nativeTipPopupHwnd) || GetWindow(bar->nativeTipPopupHwnd, GW_OWNER) != bar->hTray)) {
+            bar->nativeTipPopupHwnd = nullptr;
+        }
+        if (!bar->nativeTipPopupHwnd) {
+            std::vector<HWND> afterList;
+            CollectOwnedXamlPopups(bar->hTray, GetCurrentThreadId(), afterList);
+            HWND found = nullptr;
+            if (beforeList) {
+                for (HWND h : afterList) {
+                    if (std::find(beforeList->begin(), beforeList->end(), h) == beforeList->end()) {
+                        found = h;
+                        break;
+                    }
+                }
+            }
+            if (!found && afterList.size() == 1) {
+                found = afterList[0];
+            }
+            if (!found) {
+                double bestDist = 1e18;
+                for (HWND h : afterList) {
+                    if (!IsWindowVisible(h)) continue;
+                    RECT rc{};
+                    if (!GetWindowRect(h, &rc)) continue;
+                    double cx = static_cast<double>(rc.left + rc.right) * 0.5;
+                    double by = static_cast<double>(rc.bottom);
+                    double dist = std::abs(cx - static_cast<double>(bar->nativeTipExpectedCenterX))
+                        + std::abs(by - static_cast<double>(bar->nativeTipExpectedBottomY));
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        found = h;
+                    }
+                }
+            }
+            bar->nativeTipPopupHwnd = found;
+        }
+        if (bar->nativeTipPopupHwnd && IsWindow(bar->nativeTipPopupHwnd)) {
+            SetWindowPos(bar->nativeTipPopupHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+
     class TooltipTask : public ITask {
     public:
         std::shared_ptr<BarState> bar;
@@ -1932,6 +2013,14 @@ namespace {
                     popup.IsHitTestVisible(false);
                     popup.Child(border);
 
+                    std::weak_ptr<BarState> weakBar = bar;
+                    bar->nativeTipOpenedToken = popup.Opened(
+                        [weakBar](winrt::Windows::Foundation::IInspectable const&, winrt::Windows::Foundation::IInspectable const&) {
+                            if (auto sb = weakBar.lock()) {
+                                PromoteNativeTipPopupTopMost(sb, nullptr);
+                            }
+                        });
+
                     try {
                         Automation::AutomationProperties::SetAccessibilityView(tb, Automation::Peers::AccessibilityView::Raw);
                         Automation::AutomationProperties::SetAccessibilityView(noiseLayer, Automation::Peers::AccessibilityView::Raw);
@@ -1995,6 +2084,8 @@ namespace {
 
                 bar->nativeTipPopup->HorizontalOffset(horiz);
                 bar->nativeTipPopup->VerticalOffset(vert);
+                bar->nativeTipExpectedCenterX = static_cast<int>(std::llround(static_cast<double>(rcTray.left) + (horiz + tipW * 0.5) * effScale));
+                bar->nativeTipExpectedBottomY = static_cast<int>(std::llround(static_cast<double>(rcTray.top) + (vert + tipH) * effScale));
                 bar->lastNativeTipAnchor = anchorRect;
 
                 winrt::Windows::UI::Composition::Visual vis{ nullptr };
@@ -2008,8 +2099,15 @@ namespace {
                     if (vis) {
                         try { vis.StopAnimation(L"Opacity"); vis.Opacity(0.0f); } catch (...) {}
                     }
+                    std::vector<HWND> beforePopups;
+                    bool tookSnapshot = false;
+                    if (!bar->nativeTipPopupHwnd || !IsWindow(bar->nativeTipPopupHwnd)) {
+                        CollectOwnedXamlPopups(bar->hTray, GetCurrentThreadId(), beforePopups);
+                        tookSnapshot = true;
+                    }
                     bar->nativeTipOpenAtomic.store(true);
                     bar->nativeTipPopup->IsOpen(true);
+                    PromoteNativeTipPopupTopMost(bar, tookSnapshot ? &beforePopups : nullptr);
                     if (vis && comp) {
                         try {
                             auto anim = comp.CreateScalarKeyFrameAnimation();
@@ -2026,15 +2124,18 @@ namespace {
                     } else if (vis) {
                         try { vis.Opacity(1.0f); } catch (...) {}
                     }
-                } else if (wasClosing && vis && comp) {
-                    try {
-                        auto anim = comp.CreateScalarKeyFrameAnimation();
-                        auto ease = comp.CreateCubicBezierEasingFunction({0.25f, 0.1f}, {0.25f, 1.0f});
-                        anim.InsertKeyFrame(1.0f, 1.0f, ease);
-                        anim.Duration(std::chrono::milliseconds(140));
-                        vis.StartAnimation(L"Opacity", anim);
-                    } catch (...) {
-                        try { vis.Opacity(1.0f); } catch (...) {}
+                } else {
+                    PromoteNativeTipPopupTopMost(bar, nullptr);
+                    if (wasClosing && vis && comp) {
+                        try {
+                            auto anim = comp.CreateScalarKeyFrameAnimation();
+                            auto ease = comp.CreateCubicBezierEasingFunction({0.25f, 0.1f}, {0.25f, 1.0f});
+                            anim.InsertKeyFrame(1.0f, 1.0f, ease);
+                            anim.Duration(std::chrono::milliseconds(140));
+                            vis.StartAnimation(L"Opacity", anim);
+                        } catch (...) {
+                            try { vis.Opacity(1.0f); } catch (...) {}
+                        }
                     }
                 }
                 bar->nativeTipOpen = true;
