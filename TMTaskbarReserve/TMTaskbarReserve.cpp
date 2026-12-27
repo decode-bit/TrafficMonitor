@@ -42,8 +42,14 @@
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Foundation.Numerics.h>
+#include <winrt/Windows.Graphics.Effects.h>
+#include <winrt/Windows.UI.h>
+#include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Xaml.h>
+#include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
+#include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 #include <winrt/Windows.UI.Xaml.Automation.h>
 #include <winrt/Windows.UI.Xaml.Automation.Peers.h>
@@ -70,7 +76,7 @@ namespace {
         {0xb4e29a10, 0x6f3c, 0x4a5d, {0x9e, 0x12, 0x3c, 0x7a, 0x8b, 0x9d, 0x0e, 0x5f}};
 
     const LONG TM_SHARED_MAGIC = 0x54524D53;
-    const LONG TM_SHARED_VERSION = 7;
+    const LONG TM_SHARED_VERSION = 8;
 
     // ---------------- 统一 DPI 缩放常数（全部以 DIP 为基准，像素值 = DIP * scale，scale = DPI / 96.0） ----------------
     constexpr double kGapDip = 6.0;               // 右保护/时钟安全间距（DIP）：200% 缩放 = 12px
@@ -113,7 +119,15 @@ namespace {
         volatile LONG slotSide;          // 主程序写入：0 = TM 在右侧（默认），1 = TM 在左侧（左对齐分支）
         volatile LONG rootRefreshReq;    // DLL 写入：请求主程序重新触发 IXDE 刷新视觉树根缓存
         volatile LONG rootRefreshAck;    // DLL 写入：已完成刷新并确认的请求序号
-        volatile LONG startLeftScreen;   // DLL 写入：目标任务栏「开始」按钮当前真实屏幕左边缘 X（像素）
+        volatile LONG startLeftScreen;     // DLL 写入：目标任务栏「开始」按钮当前真实屏幕左边缘 X（像素）
+        volatile LONG nativeTooltipReady;  // DLL 写入：1 = 原生 XAML ToolTip 就绪
+        volatile LONG tooltipVisible;      // 主程序写入：1 = 显示，0 = 隐藏
+        volatile LONG tooltipSeq;          // 主程序写入：每次更新递增
+        volatile LONG tooltipAnchorLeft;   // 主程序写入：TM 屏幕左边缘（像素）
+        volatile LONG tooltipAnchorTop;    // 主程序写入：TM 屏幕上边缘（像素）
+        volatile LONG tooltipAnchorWidth;  // 主程序写入：TM 宽度（像素）
+        volatile LONG tooltipAnchorHeight; // 主程序写入：TM 高度（像素）
+        wchar_t tooltipText[2048];         // 主程序写入：UTF-16 提示正文（'\0' 结尾）
     };
 #pragma pack(pop)
 
@@ -147,21 +161,28 @@ namespace {
 
     struct SharedMemClient {
         HANDLE hMap = nullptr;
+        HANDLE hExtWake = nullptr;
         TMReserveShared* p = nullptr;
 
         bool OpenExisting() {
-            if (p) return true;
             DWORD sid = 0;
             ProcessIdToSessionId(GetCurrentProcessId(), &sid);
-            std::wstring name = L"Local\\TMReserveShared_v7_S" + std::to_wstring(sid);
-            // 仅需读写权限，配合外部 SECURITY_ATTRIBUTES（DACL 含 Everyone + Medium IL 标签），兼容 Medium/High IL
-            hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name.c_str());
-            if (!hMap) return false;
-            p = reinterpret_cast<TMReserveShared*>(MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(TMReserveShared)));
-            if (!p) { CloseHandle(hMap); hMap = nullptr; return false; }
+            if (!p) {
+                std::wstring name = L"Local\\TMReserveShared_v8_S" + std::to_wstring(sid);
+                // 仅需读写权限，配合外部 SECURITY_ATTRIBUTES（DACL 含 AU + Medium IL 标签），兼容 Medium/High IL
+                hMap = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name.c_str());
+                if (!hMap) return false;
+                p = reinterpret_cast<TMReserveShared*>(MapViewOfFile(hMap, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(TMReserveShared)));
+                if (!p) { CloseHandle(hMap); hMap = nullptr; return false; }
+            }
+            if (!hExtWake) {
+                std::wstring wakeName = L"Local\\TMReserveWake_v8_S" + std::to_wstring(sid);
+                hExtWake = OpenEventW(SYNCHRONIZE, FALSE, wakeName.c_str());
+            }
             return true;
         }
         ~SharedMemClient() {
+            if (hExtWake) CloseHandle(hExtWake);
             if (p) UnmapViewOfFile(p);
             if (hMap) CloseHandle(hMap);
         }
@@ -531,6 +552,14 @@ namespace {
         double lastAppliedMarginLeftDip = -1.0;
         std::shared_ptr<FrameworkElement> evRep;    // 仅 UI 线程读写的事件回调保活引用（worker 不碰）
         winrt::event_token layoutUpdatedToken{};    // LayoutUpdated 订阅句柄（UI 线程注册/注销）
+        std::shared_ptr<Controls::Primitives::Popup> nativeTipPopup; // 仅 UI 线程读写：explorer 原生 XAML 浮动弹窗（AcrylicBrush + ThemeShadow）
+        std::shared_ptr<Controls::Border> nativeTipBorder;           // 仅 UI 线程读写
+        std::shared_ptr<Controls::TextBlock> nativeTipText;          // 仅 UI 线程读写
+        ElementTheme lastNativeTipTheme = ElementTheme::Default;     // 仅 UI 线程读写
+        bool nativeTipOpen = false;                 // 仅 UI 线程读写
+        std::wstring lastNativeTipText;             // 仅 UI 线程读写
+        RECT lastNativeTipAnchor{};                 // 仅 UI 线程读写
+        std::atomic<bool> nativeTipFailed{false};   // 跨线程只读：创建/打开原生 Popup 抛异常后自动退回 Win32 兜底
         std::atomic<bool> eventHookActive{false};   // 事件订阅是否有效（跨线程只读检查）
         std::atomic<bool> layoutDirty{false};       // LayoutUpdated 置位，由 worker 唤醒消费并先查 UIA 再投递 ApplyTask
         std::atomic<ULONGLONG> lastLayoutWakeTick{0}; // LayoutUpdated 唤醒 worker 的去抖时间戳
@@ -555,6 +584,8 @@ namespace {
         RECT lastPostedTrayRect{};
         LONG lastPostedMode = -1;
         bool lastPostedIsTm = false;
+        LONG lastPostedTooltipSeq = -1;
+        bool lastPostedTooltipVis = false;
     };
 
     static std::vector<std::shared_ptr<BarState>> g_bars;   // 仅 worker 线程访问
@@ -1432,9 +1463,389 @@ namespace {
         }
     }
 
+    // 仅在 UI 线程调用：关闭并释放原生 XAML ToolTip Popup
+    static void CloseNativeToolTipOnUiThread(const std::shared_ptr<BarState>& bar) {
+        if (!bar) return;
+        if (bar->nativeTipPopup && *(bar->nativeTipPopup)) {
+            try { bar->nativeTipPopup->IsOpen(false); } catch (...) {}
+            try { bar->nativeTipPopup->Child(nullptr); } catch (...) {}
+        }
+        bar->nativeTipPopup = nullptr;
+        bar->nativeTipBorder = nullptr;
+        bar->nativeTipText = nullptr;
+        bar->lastNativeTipTheme = ElementTheme::Default;
+        bar->nativeTipOpen = false;
+        bar->lastNativeTipText.clear();
+        bar->lastNativeTipAnchor = RECT{};
+    }
+
+    static ElementTheme ResolveNativeTipTheme(const FrameworkElement& frame) {
+        ElementTheme theme = ElementTheme::Default;
+        try { theme = frame.ActualTheme(); } catch (...) {}
+        if (theme == ElementTheme::Default) {
+            try {
+                theme = (Application::Current().RequestedTheme() == ApplicationTheme::Light)
+                    ? ElementTheme::Light : ElementTheme::Dark;
+            } catch (...) {
+                theme = ElementTheme::Dark;
+            }
+        }
+        return theme;
+    }
+
+    // ---------------- Win11 HostBackdrop Acrylic Composition Effect Interop (零额外链接库) ----------------
+    constexpr GUID kClsidD2D1GaussianBlur = {0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};
+    constexpr GUID kClsidD2D1Composite    = {0x48fc9f51, 0xf6ac, 0x48f1, {0x8b, 0x58, 0x3b, 0x28, 0xac, 0x46, 0xf7, 0x6d}};
+
+    enum GraphicsEffectPropMappingLocal : int { GEPM_Unknown = 0, GEPM_Direct = 1 };
+
+    struct __declspec(uuid("2FC57384-A068-44D7-A331-30982FCF7177")) IGraphicsEffectD2D1InteropLocal : ::IUnknown {
+        virtual HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(LPCWSTR name, UINT* index, GraphicsEffectPropMappingLocal* mapping) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetProperty(UINT index, void** value) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetSource(UINT index, void** source) = 0;
+        virtual HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) = 0;
+    };
+
+    struct D2D1EffectNode : winrt::implements<
+        D2D1EffectNode,
+        winrt::Windows::Graphics::Effects::IGraphicsEffect,
+        winrt::Windows::Graphics::Effects::IGraphicsEffectSource,
+        IGraphicsEffectD2D1InteropLocal> {
+        GUID effectId{};
+        winrt::hstring effectName;
+        std::vector<winrt::Windows::Foundation::IPropertyValue> props;
+        std::vector<winrt::Windows::Graphics::Effects::IGraphicsEffectSource> sources;
+
+        D2D1EffectNode(GUID id, std::wstring name,
+            std::vector<winrt::Windows::Foundation::IPropertyValue> p,
+            std::vector<winrt::Windows::Graphics::Effects::IGraphicsEffectSource> s)
+            : effectId(id), effectName(name), props(std::move(p)), sources(std::move(s)) {}
+
+        winrt::hstring Name() const { return effectName; }
+        void Name(winrt::hstring const& n) { effectName = n; }
+
+        HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) override {
+            if (!id) return E_POINTER;
+            *id = effectId;
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(LPCWSTR, UINT*, GraphicsEffectPropMappingLocal*) override {
+            return E_INVALIDARG;
+        }
+        HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) override {
+            if (!count) return E_POINTER;
+            *count = static_cast<UINT>(props.size());
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetProperty(UINT index, void** value) override {
+            if (!value) return E_POINTER;
+            if (index >= props.size()) return E_INVALIDARG;
+            winrt::Windows::Foundation::IPropertyValue pv = props[index];
+            *value = winrt::detach_abi(pv);
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetSource(UINT index, void** source) override {
+            if (!source) return E_POINTER;
+            if (index >= sources.size()) return E_INVALIDARG;
+            winrt::Windows::Graphics::Effects::IGraphicsEffectSource s = sources[index];
+            *source = winrt::detach_abi(s);
+            return S_OK;
+        }
+        HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) override {
+            if (!count) return E_POINTER;
+            *count = static_cast<UINT>(sources.size());
+            return S_OK;
+        }
+    };
+
+    // 始终保持实时模糊的 HostBackdrop Acrylic 画刷（绕过 UWP AcrylicBrush 在非激活任务栏窗口下退化为纯灰的限制）
+    struct HostAcrylicBrush : Media::XamlCompositionBrushBaseT<HostAcrylicBrush> {
+        winrt::Windows::UI::Composition::Compositor compositor{ nullptr };
+        bool isLight = false;
+
+        HostAcrylicBrush(winrt::Windows::UI::Composition::Compositor c, bool light)
+            : compositor(std::move(c)), isLight(light) {
+            FallbackColor(light
+                ? winrt::Windows::UI::Color{255, 249, 249, 249}
+                : winrt::Windows::UI::Color{255, 44, 44, 44});
+        }
+
+        void OnConnected() {
+            if (CompositionBrush() || !compositor) return;
+            try {
+                using PV = winrt::Windows::Foundation::PropertyValue;
+                using SrcParam = winrt::Windows::UI::Composition::CompositionEffectSourceParameter;
+                using IPropVal = winrt::Windows::Foundation::IPropertyValue;
+                using ISrc = winrt::Windows::Graphics::Effects::IGraphicsEffectSource;
+                using IEffect = winrt::Windows::Graphics::Effects::IGraphicsEffect;
+
+                auto blur = winrt::make_self<D2D1EffectNode>(
+                    kClsidD2D1GaussianBlur, L"BackdropBlur",
+                    std::vector<IPropVal>{
+                        PV::CreateSingle(30.0f).as<IPropVal>(),
+                        PV::CreateUInt32(1u).as<IPropVal>(),   // D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED
+                        PV::CreateUInt32(1u).as<IPropVal>()    // D2D1_BORDER_MODE_HARD
+                    },
+                    std::vector<ISrc>{ SrcParam(L"backdrop") });
+
+                auto comp = winrt::make_self<D2D1EffectNode>(
+                    kClsidD2D1Composite, L"TintComposite",
+                    std::vector<IPropVal>{
+                        PV::CreateUInt32(0u).as<IPropVal>()    // D2D1_COMPOSITE_MODE_SOURCE_OVER
+                    },
+                    std::vector<ISrc>{ blur.as<ISrc>(), SrcParam(L"tintColor") });
+
+                auto factory = compositor.CreateEffectFactory(comp.as<IEffect>());
+                auto brush = factory.CreateBrush();
+                brush.SetSourceParameter(L"backdrop", compositor.CreateHostBackdropBrush());
+
+                auto tintCol = isLight
+                    ? winrt::Windows::UI::Color{204, 249, 249, 249}
+                    : winrt::Windows::UI::Color{199, 49, 49, 49};
+                brush.SetSourceParameter(L"tintColor", compositor.CreateColorBrush(tintCol));
+
+                CompositionBrush(brush);
+            } catch (...) {}
+        }
+
+        void OnDisconnected() {
+            try {
+                if (auto cb = CompositionBrush()) {
+                    CompositionBrush(nullptr);
+                    cb.Close();
+                }
+            } catch (...) {}
+        }
+    };
+
+    static void ApplyNativeTipTheme(const FrameworkElement& frame, Controls::Border& border, Controls::TextBlock& tb, ElementTheme theme) {
+        bool isLight = (theme == ElementTheme::Light);
+        try { border.RequestedTheme(theme); } catch (...) {}
+
+        auto tryRes = [](const wchar_t* key) -> winrt::Windows::Foundation::IInspectable {
+            try {
+                auto app = Application::Current();
+                if (!app) return nullptr;
+                auto res = app.Resources();
+                if (!res) return nullptr;
+                return res.TryLookup(winrt::box_value(winrt::hstring(key)));
+            } catch (...) {
+                return nullptr;
+            }
+        };
+
+        // Background: 优先使用始终激活的 Composition HostBackdrop Acrylic 画刷；失败时退回 explorer 资源画刷
+        Media::Brush bgBrush{ nullptr };
+        try {
+            auto vis = Hosting::ElementCompositionPreview::GetElementVisual(frame);
+            if (vis) {
+                if (auto compositor = vis.Compositor()) {
+                    auto hostAcrylic = winrt::make_self<HostAcrylicBrush>(compositor, isLight);
+                    bgBrush = hostAcrylic.as<Media::Brush>();
+                }
+            }
+        } catch (...) {}
+
+        if (!bgBrush) {
+            if (auto obj = tryRes(L"AcrylicBackgroundFillColorDefaultBrush")) {
+                bgBrush = obj.try_as<Media::Brush>();
+            }
+        }
+        if (!bgBrush) {
+            bgBrush = Media::SolidColorBrush(isLight
+                ? winrt::Windows::UI::Color{255, 249, 249, 249}
+                : winrt::Windows::UI::Color{255, 44, 44, 44});
+        }
+        try { border.Background(bgBrush); } catch (...) {}
+
+        // BorderBrush: 优先 WinUI SurfaceStrokeColorFlyoutBrush，兜底极细半透明玻璃描边
+        Media::Brush borderBrush{ nullptr };
+        if (auto obj = tryRes(L"SurfaceStrokeColorFlyoutBrush")) {
+            borderBrush = obj.try_as<Media::Brush>();
+        }
+        if (!borderBrush) {
+            borderBrush = Media::SolidColorBrush(isLight
+                ? winrt::Windows::UI::Color{28, 0, 0, 0}
+                : winrt::Windows::UI::Color{32, 255, 255, 255});
+        }
+        try { border.BorderBrush(borderBrush); } catch (...) {}
+
+        // BorderThickness
+        Thickness borderThick{1.0, 1.0, 1.0, 1.0};
+        if (auto obj = tryRes(L"ToolTipBorderThemeThickness")) {
+            if (auto th = obj.try_as<Thickness>()) borderThick = *th;
+        }
+        try { border.BorderThickness(borderThick); } catch (...) {}
+
+        // CornerRadius: 匹配 Win11 ControlCornerRadius (4.0)
+        CornerRadius corner{4.0, 4.0, 4.0, 4.0};
+        if (auto obj = tryRes(L"ControlCornerRadius")) {
+            if (auto cr = obj.try_as<CornerRadius>()) {
+                if (cr->TopLeft > 0.0) corner = *cr;
+            }
+        }
+        try { border.CornerRadius(corner); } catch (...) {}
+
+        // Padding: 优先 WinUI 2.x ToolTipBorderPadding (9,6,9,8)，其次 ToolTipBorderThemePadding (8,5,8,7)
+        Thickness padding{9.0, 6.0, 9.0, 8.0};
+        if (auto obj = tryRes(L"ToolTipBorderPadding")) {
+            if (auto th = obj.try_as<Thickness>()) padding = *th;
+        } else if (auto obj2 = tryRes(L"ToolTipBorderThemePadding")) {
+            if (auto th = obj2.try_as<Thickness>()) padding = *th;
+        }
+        try { border.Padding(padding); } catch (...) {}
+
+        // Foreground
+        Media::Brush fgBrush{ nullptr };
+        if (auto obj = tryRes(L"ToolTipForeground")) {
+            fgBrush = obj.try_as<Media::Brush>();
+        }
+        if (!fgBrush) {
+            if (auto obj = tryRes(L"TextFillColorPrimaryBrush")) {
+                fgBrush = obj.try_as<Media::Brush>();
+            }
+        }
+        if (!fgBrush) {
+            fgBrush = Media::SolidColorBrush(isLight
+                ? winrt::Windows::UI::Color{228, 0, 0, 0}
+                : winrt::Windows::UI::Color{255, 255, 255, 255});
+        }
+        try { tb.Foreground(fgBrush); } catch (...) {}
+
+        // FontSize / FontFamily
+        double fontSize = 12.0;
+        if (auto obj = tryRes(L"ToolTipContentThemeFontSize")) {
+            if (auto d = obj.try_as<double>()) fontSize = *d;
+        }
+        try { tb.FontSize(fontSize); } catch (...) {}
+        if (auto obj = tryRes(L"ContentControlThemeFontFamily")) {
+            if (auto ff = obj.try_as<Media::FontFamily>()) {
+                try { tb.FontFamily(ff); } catch (...) {}
+            }
+        }
+
+        // ThemeShadow
+        try {
+            Media::ThemeShadow shadow;
+            border.Shadow(shadow);
+            border.Translation({0.0f, 0.0f, 16.0f});
+        } catch (...) {}
+    }
+
+    class TooltipTask : public ITask {
+    public:
+        std::shared_ptr<BarState> bar;
+        std::shared_ptr<FrameworkElement> frame;
+        bool show = false;
+        std::wstring text;
+        RECT anchorRect{};
+        double scale = 1.0;
+
+        TooltipTask(std::shared_ptr<BarState> b, std::shared_ptr<FrameworkElement> f,
+            bool s, std::wstring t, RECT rc, double sc)
+            : bar(std::move(b)), frame(std::move(f)), show(s), text(std::move(t)), anchorRect(rc), scale(sc) {}
+
+        void Run() override {
+            if (!bar) return;
+            if (!show || text.empty() || !frame || !*frame) {
+                if (bar->nativeTipPopup && *(bar->nativeTipPopup)) {
+                    try { bar->nativeTipPopup->IsOpen(false); } catch (...) {}
+                }
+                bar->nativeTipOpen = false;
+                return;
+            }
+            try {
+                if (!frame->IsLoaded()) {
+                    CloseNativeToolTipOnUiThread(bar);
+                    return;
+                }
+                auto xr = frame->XamlRoot();
+                if (!xr) return;
+                double xrScale = xr.RasterizationScale();
+                auto xrSize = xr.Size();
+                RECT rcTray{};
+                if (!GetWindowRect(bar->hTray, &rcTray)) return;
+                double effScale = (xrScale > 0.1) ? xrScale : ((scale > 0.1) ? scale : 1.0);
+                ElementTheme curTheme = ResolveNativeTipTheme(*frame);
+                if (!bar->nativeTipPopup) {
+                    Controls::TextBlock tb;
+                    tb.TextWrapping(TextWrapping::Wrap);
+                    tb.MaxWidth(420.0);
+                    tb.IsHitTestVisible(false);
+
+                    Controls::Border border;
+                    border.Child(tb);
+                    border.IsHitTestVisible(false);
+                    ApplyNativeTipTheme(*frame, border, tb, curTheme);
+
+                    Controls::Primitives::Popup popup;
+                    popup.XamlRoot(xr);
+                    popup.ShouldConstrainToRootBounds(false);
+                    popup.IsLightDismissEnabled(false);
+                    popup.IsHitTestVisible(false);
+                    popup.Child(border);
+
+                    bar->nativeTipPopup = std::make_shared<Controls::Primitives::Popup>(popup);
+                    bar->nativeTipBorder = std::make_shared<Controls::Border>(border);
+                    bar->nativeTipText = std::make_shared<Controls::TextBlock>(tb);
+                    bar->lastNativeTipTheme = curTheme;
+                } else {
+                    if (bar->nativeTipPopup->XamlRoot() != xr) {
+                        bar->nativeTipPopup->XamlRoot(xr);
+                    }
+                    if (curTheme != bar->lastNativeTipTheme) {
+                        ApplyNativeTipTheme(*frame, *bar->nativeTipBorder, *bar->nativeTipText, curTheme);
+                        bar->lastNativeTipTheme = curTheme;
+                    }
+                }
+
+                bool isOpenNow = bar->nativeTipPopup->IsOpen();
+                if (text != bar->lastNativeTipText || !isOpenNow) {
+                    bar->nativeTipText->Text(winrt::hstring(text));
+                    bar->lastNativeTipText = text;
+                }
+
+                bar->nativeTipBorder->Measure(winrt::Windows::Foundation::Size{440.0f, 10000.0f});
+                auto ds = bar->nativeTipBorder->DesiredSize();
+                double tipW = DMax(20.0, static_cast<double>(ds.Width));
+                double tipH = DMax(20.0, static_cast<double>(ds.Height));
+
+                double localCenterX = (static_cast<double>(anchorRect.left + anchorRect.right) * 0.5 - static_cast<double>(rcTray.left)) / effScale;
+                double horiz = DMin(DMax(localCenterX - tipW * 0.5, 4.0), DMax(4.0, static_cast<double>(xrSize.Width) - tipW - 4.0));
+
+                bool isTopBar = false;
+                if (HMONITOR hMon = MonitorFromWindow(bar->hTray, MONITOR_DEFAULTTONEAREST)) {
+                    MONITORINFO mi{};
+                    mi.cbSize = sizeof(mi);
+                    if (GetMonitorInfoW(hMon, &mi)) {
+                        int trayMidY = (rcTray.top + rcTray.bottom) / 2;
+                        int monMidY = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+                        isTopBar = (trayMidY < monMidY);
+                    }
+                }
+                double vert = isTopBar ? (static_cast<double>(xrSize.Height) + 8.0) : -(tipH + 8.0);
+
+                bar->nativeTipPopup->HorizontalOffset(horiz);
+                bar->nativeTipPopup->VerticalOffset(vert);
+                bar->lastNativeTipAnchor = anchorRect;
+
+                if (!isOpenNow) {
+                    bar->nativeTipPopup->IsOpen(true);
+                }
+                bar->nativeTipOpen = true;
+            } catch (...) {
+                bar->nativeTipFailed.store(true);
+                CloseNativeToolTipOnUiThread(bar);
+            }
+        }
+    };
+
     // 仅在 UI 线程调用：注销当前 LayoutUpdated 订阅并清空事件保活与双态缓存（不依赖外部传入的 rep 是否非空）
     static void UnhookEventOnUiThread(const std::shared_ptr<BarState>& bar) {
         if (!bar) return;
+        CloseNativeToolTipOnUiThread(bar);
         std::shared_ptr<FrameworkElement> localEvRep = bar->evRep; // 先抓住强引用保活，确保注销时对象未析构
         if (bar->eventHookActive.exchange(false)) {
             if (localEvRep && *localEvRep) {
@@ -1473,6 +1884,7 @@ namespace {
             bool expected = false;
             if (!finished.compare_exchange_strong(expected, true)) return;
             if (bar) {
+                CloseNativeToolTipOnUiThread(bar);
                 if (oldRep && *oldRep) {
                     try { (*oldRep).ClearValue(UIElement::RenderTransformProperty()); } catch (...) {}
                     try { (*oldRep).ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
@@ -1785,10 +2197,14 @@ namespace {
                 for (auto& b : g_bars) {
                     DispatchRestore(b);
                 }
+                InterlockedExchange(&sh->nativeTooltipReady, 0);
                 InterlockedExchange(&sh->dllStatus, (g_restoreOutstanding.load() <= 0) ? 3 : 4);
                 return nextWaitMs;
             }
 
+            LONG tipSeq = InterlockedCompareExchange(&sh->tooltipSeq, 0, 0);
+            LONG tipVis = InterlockedCompareExchange(&sh->tooltipVisible, 0, 0);
+            bool targetTipReady = false;
             ULONGLONG nowTick = GetTickCount64();
             bool anyApplied = false;
 
@@ -1990,8 +2406,44 @@ namespace {
                 }
 
                 if (bar->applied.load()) anyApplied = true;
+
+                if (isTmBar) {
+                    bool readyHere = bar->applied.load() && !bar->nativeTipFailed.load() &&
+                        bar->frame && bar->hMsgWnd && IsWindow(bar->hMsgWnd);
+                    if (readyHere) targetTipReady = true;
+                    if (readyHere && (tipSeq != bar->lastPostedTooltipSeq || (tipVis != 0) != bar->lastPostedTooltipVis)) {
+                        RECT anc{};
+                        std::wstring tipText;
+                        if (tipVis != 0) {
+                            LONG aL = InterlockedCompareExchange(&sh->tooltipAnchorLeft, 0, 0);
+                            LONG aT = InterlockedCompareExchange(&sh->tooltipAnchorTop, 0, 0);
+                            LONG aW = InterlockedCompareExchange(&sh->tooltipAnchorWidth, 0, 0);
+                            LONG aH = InterlockedCompareExchange(&sh->tooltipAnchorHeight, 0, 0);
+                            anc = RECT{ aL, aT, aL + aW, aT + aH };
+                            wchar_t buf[2048] = {};
+                            for (size_t k = 0; k < 2047; ++k) {
+                                wchar_t ch = sh->tooltipText[k];
+                                buf[k] = ch;
+                                if (ch == L'\0') break;
+                            }
+                            buf[2047] = L'\0';
+                            tipText = buf;
+                        }
+                        auto ttTask = std::make_shared<TooltipTask>(bar, bar->frame, tipVis != 0, std::move(tipText), anc, scale);
+                        if (PostTaskAsync(bar->hMsgWnd, ttTask)) {
+                            bar->lastPostedTooltipSeq = tipSeq;
+                            bar->lastPostedTooltipVis = (tipVis != 0);
+                        }
+                    }
+                } else if (bar->lastPostedTooltipVis && bar->hMsgWnd && IsWindow(bar->hMsgWnd)) {
+                    auto ttHide = std::make_shared<TooltipTask>(bar, bar->frame, false, L"", RECT{}, scale);
+                    if (PostTaskAsync(bar->hMsgWnd, ttHide)) {
+                        bar->lastPostedTooltipVis = false;
+                    }
+                }
             }
 
+            InterlockedExchange(&sh->nativeTooltipReady, targetTipReady ? 1 : 0);
             InterlockedExchange(&sh->dllStatus, anyApplied ? 2 : 4);
         } catch (...) {}
         return nextWaitMs;
@@ -2006,7 +2458,10 @@ namespace {
         auto ctx = std::make_unique<WorkerCtx>();
         DWORD nextWaitMs = kWorkerIdleWaitMs;
         for (;;) {
-            if (hWake) {
+            if (hWake && shm->hExtWake) {
+                HANDLE waitHandles[2] = { hWake, shm->hExtWake };
+                WaitForMultipleObjects(2, waitHandles, FALSE, nextWaitMs);
+            } else if (hWake) {
                 WaitForSingleObject(hWake, nextWaitMs);
             } else {
                 Sleep(nextWaitMs);

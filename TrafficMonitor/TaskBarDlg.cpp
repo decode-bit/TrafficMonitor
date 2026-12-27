@@ -1053,6 +1053,7 @@ BOOL CTaskBarDlg::OnInitDialog()
 
     SetBackgroundColor(theApp.m_taskbar_data.back_color);
 
+    m_win11_tooltip.SetSlotReserve(GetSlotReserve());
     SetTimer(TASKBAR_TIMER, 1000, NULL);
 
     return TRUE;  // return TRUE unless you set the focus to a control

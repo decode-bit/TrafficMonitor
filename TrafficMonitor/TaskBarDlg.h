@@ -11,6 +11,8 @@
 #include "Win11TooltipWnd.h"
 #include <list>
 
+class CWin11SlotReserve;
+
 // CTaskBarDlg 对话框
 #define TASKBAR_WND_HEIGHT DPI(32)				//任务栏窗口的高度
 #define WM_TASKBAR_MENU_POPED_UP (WM_USER + 1004)		//定义任务栏窗口右键菜单弹出时发出的消息
@@ -90,6 +92,7 @@ protected:
     virtual void CheckTaskbarOnTopOrBottom() = 0;		//检查任务栏是否在屏幕的顶部或底部，并将结果保存在m_taskbar_on_top_or_bottom中
     virtual HWND GetParentHwnd() = 0;
     virtual bool SelfManagedScreenPos() const { return false; }	//派生类是否自行计算并校正屏幕绝对位置（Win11 任务栏窗口使用）
+    virtual CWin11SlotReserve* GetSlotReserve() { return nullptr; }
 
     virtual void DoDataExchange(CDataExchange* pDX);    // DDX/DDV 支持
 

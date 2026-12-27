@@ -14,6 +14,7 @@ private:
     void ResetTaskbarPos() override;
     virtual HWND GetParentHwnd() override;
     bool SelfManagedScreenPos() const override { return true; }
+    CWin11SlotReserve* GetSlotReserve() override { return &m_slotReserve; }
 
     HWND m_hNotify;     //任务栏通知区域的句柄
     HWND m_hStart;      //开始按钮的句柄

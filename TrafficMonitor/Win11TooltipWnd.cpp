@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "Win11TooltipWnd.h"
+#include "Win11SlotReserve.h"
 #include "D2D1Support.h"
 #include "WindowsSettingHelper.h"
 #include <algorithm>
@@ -163,6 +164,21 @@ void CWin11TooltipWnd::UpdateText(const std::wstring& text, HWND hAnchor, HWND h
         return;
     }
 
+    if (m_usingNativeTooltip)
+    {
+        if (m_pSlotReserve && m_pSlotReserve->IsNativeTooltipReady())
+        {
+            RECT rcAnc{};
+            if (m_hAnchor && ::IsWindow(m_hAnchor))
+                ::GetWindowRect(m_hAnchor, &rcAnc);
+            m_pSlotReserve->UpdateNativeTooltip(true, m_text, rcAnc);
+            return;
+        }
+        m_usingNativeTooltip = false;
+        ShowNow();
+        return;
+    }
+
     CWindowsSettingHelper::CheckWindows10LightTheme();
     bool newLight = CWindowsSettingHelper::IsWindows10LightTheme();
     if (newLight != m_lightTheme)
@@ -191,6 +207,12 @@ void CWin11TooltipWnd::Hide()
     m_pendingShow = false;
     m_visible = false;
 
+    if (m_usingNativeTooltip && m_pSlotReserve)
+    {
+        m_pSlotReserve->UpdateNativeTooltip(false, L"", RECT{});
+    }
+    m_usingNativeTooltip = false;
+
     if (m_hWnd && ::IsWindow(m_hWnd))
     {
         ::KillTimer(m_hWnd, TIMER_SHOW_DELAY);
@@ -218,6 +240,8 @@ void CWin11TooltipWnd::Destroy()
 
 void CWin11TooltipWnd::EnsureTopMost()
 {
+    if (m_usingNativeTooltip)
+        return;
     if (m_hWnd && ::IsWindow(m_hWnd))
     {
         ::SetWindowPos(m_hWnd, HWND_TOPMOST, 0, 0, 0, 0,
@@ -585,6 +609,22 @@ void CWin11TooltipWnd::ShowNow()
         Hide();
         return;
     }
+
+    // 优先复用 explorer.exe 内的原生 XAML ToolTip，与 Win11 系统托盘提示 100% 同源
+    if (m_pSlotReserve && m_pSlotReserve->IsNativeTooltipReady())
+    {
+        RECT rcAnc{};
+        if (m_hAnchor && ::IsWindow(m_hAnchor))
+            ::GetWindowRect(m_hAnchor, &rcAnc);
+        m_pSlotReserve->UpdateNativeTooltip(true, m_text, rcAnc);
+        if (::IsWindowVisible(m_hWnd))
+            ::ShowWindow(m_hWnd, SW_HIDE);
+        m_usingNativeTooltip = true;
+        m_visible = true;
+        ::SetTimer(m_hWnd, TIMER_WATCHDOG, kWatchdogMs, nullptr);
+        return;
+    }
+    m_usingNativeTooltip = false;
 
     CWindowsSettingHelper::CheckWindows10LightTheme();
     m_lightTheme = CWindowsSettingHelper::IsWindows10LightTheme();

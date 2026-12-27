@@ -30,12 +30,20 @@ namespace {
         volatile LONG slotSide;        //TM 停靠侧向：0 = 任务栏右侧（默认），1 = 任务栏左侧（左对齐分支）
         volatile LONG rootRefreshReq;  //DLL 写入：请求主程序重新触发 IXDE 刷新视觉树根缓存
         volatile LONG rootRefreshAck;  //DLL 写入：已完成刷新并确认的请求序号
-        volatile LONG startLeftScreen; //DLL 写入：目标任务栏「开始」按钮当前真实屏幕左边缘 X（像素）
+        volatile LONG startLeftScreen;     //DLL 写入：目标任务栏「开始」按钮当前真实屏幕左边缘 X（像素）
+        volatile LONG nativeTooltipReady;  //DLL 写入：1 = 原生 XAML ToolTip 就绪
+        volatile LONG tooltipVisible;      //主程序写入：1 = 显示，0 = 隐藏
+        volatile LONG tooltipSeq;          //主程序写入：每次更新递增
+        volatile LONG tooltipAnchorLeft;   //主程序写入：TM 屏幕左边缘（像素）
+        volatile LONG tooltipAnchorTop;    //主程序写入：TM 屏幕上边缘（像素）
+        volatile LONG tooltipAnchorWidth;  //主程序写入：TM 宽度（像素）
+        volatile LONG tooltipAnchorHeight; //主程序写入：TM 高度（像素）
+        wchar_t tooltipText[2048];         //主程序写入：UTF-16 提示正文（'\0' 结尾）
     };
 #pragma pack(pop)
 
     const LONG TM_SHARED_MAGIC_LOCAL = 0x54524D53;
-    const LONG TM_SHARED_VERSION_LOCAL = 7;
+    const LONG TM_SHARED_VERSION_LOCAL = 8;
 
     // 与 TMTaskbarReserve.dll 中 DllGetClassObject 导出的 TAP COM 类 CLSID 严格一致
     const CLSID CLSID_TMReserveTapLocal =
@@ -74,16 +82,22 @@ CWin11SlotReserve::~CWin11SlotReserve()
         ::CloseHandle(m_hMap);
         m_hMap = nullptr;
     }
+    if (m_hWakeEvent)
+    {
+        ::CloseHandle(m_hWakeEvent);
+        m_hWakeEvent = nullptr;
+    }
 }
 
 bool CWin11SlotReserve::EnsureSharedMem()
 {
-    if (m_pView && m_hMap)
+    if (m_pView && m_hMap && m_hWakeEvent)
         return true;
 
     DWORD sid = 0;
     ::ProcessIdToSessionId(::GetCurrentProcessId(), &sid);
-    std::wstring name = L"Local\\TMReserveShared_v7_S" + std::to_wstring(sid);
+    std::wstring name = L"Local\\TMReserveShared_v8_S" + std::to_wstring(sid);
+    std::wstring wakeName = L"Local\\TMReserveWake_v8_S" + std::to_wstring(sid);
 
     // Medium IL 兼容安全描述符（修复 Standard 版在 UAC 管理员权限下运行时的权限问题）：
     //   DACL：允许 SYSTEM、Administrators 与已认证用户（AU，Authenticated Users）完全访问（替代 Everyone/WD 收紧最小权限；普通与 UAC 提权会话下的用户及 explorer 均属 AU，均可正常访问）；
@@ -99,6 +113,18 @@ bool CWin11SlotReserve::EnsureSharedMem()
         sa.lpSecurityDescriptor = pSd;
         sa.bInheritHandle = FALSE;
         pSa = &sa;
+    }
+
+    if (!m_hWakeEvent)
+    {
+        m_hWakeEvent = ::CreateEventW(pSa, FALSE, FALSE, wakeName.c_str());
+    }
+
+    if (m_pView && m_hMap)
+    {
+        if (pSd)
+            ::LocalFree(pSd);
+        return true;
     }
 
     HANDLE hMap = ::CreateFileMappingW(INVALID_HANDLE_VALUE, pSa, PAGE_READWRITE, 0, sizeof(TMReserveSharedLocal), name.c_str());
@@ -303,6 +329,14 @@ void CWin11SlotReserve::Sync(bool enable, HWND hwndTmWnd, HWND hTaskbarShell, bo
 void CWin11SlotReserve::Detach()
 {
     m_wasEnabled = false;
+    if (m_pView)
+    {
+        auto* sh = reinterpret_cast<TMReserveSharedLocal*>(m_pView);
+        InterlockedExchange(&sh->tooltipVisible, 0);
+        InterlockedIncrement(&sh->tooltipSeq);
+        if (m_hWakeEvent)
+            ::SetEvent(m_hWakeEvent);
+    }
 }
 
 int CWin11SlotReserve::GetStartLeftScreen() const
@@ -311,6 +345,51 @@ int CWin11SlotReserve::GetStartLeftScreen() const
         return 0;
     auto* sh = reinterpret_cast<TMReserveSharedLocal*>(m_pView);
     return static_cast<int>(InterlockedCompareExchange(&sh->startLeftScreen, 0, 0));
+}
+
+bool CWin11SlotReserve::IsNativeTooltipReady() const
+{
+    if (!m_pView || !m_wasEnabled)
+        return false;
+    auto* sh = reinterpret_cast<TMReserveSharedLocal*>(m_pView);
+    if (InterlockedCompareExchange(&sh->magic, 0, 0) != TM_SHARED_MAGIC_LOCAL ||
+        InterlockedCompareExchange(&sh->version, 0, 0) != TM_SHARED_VERSION_LOCAL)
+        return false;
+    if (InterlockedCompareExchange(&sh->dllStatus, 0, 0) != 2)
+        return false;
+    if (InterlockedCompareExchange(&sh->nativeTooltipReady, 0, 0) != 1)
+        return false;
+    if (m_lastDllHbTick == 0 || (::GetTickCount64() - m_lastDllHbTick) >= 2500)
+        return false;
+    return true;
+}
+
+void CWin11SlotReserve::UpdateNativeTooltip(bool visible, const std::wstring& text, const RECT& anchorRect)
+{
+    if (!m_pView)
+        return;
+    auto* sh = reinterpret_cast<TMReserveSharedLocal*>(m_pView);
+    if (visible && !text.empty())
+    {
+        size_t copyLen = text.size();
+        if (copyLen > 2047)
+            copyLen = 2047;
+        for (size_t i = 0; i < copyLen; ++i)
+            sh->tooltipText[i] = text[i];
+        sh->tooltipText[copyLen] = L'\0';
+        InterlockedExchange(&sh->tooltipAnchorLeft, static_cast<LONG>(anchorRect.left));
+        InterlockedExchange(&sh->tooltipAnchorTop, static_cast<LONG>(anchorRect.top));
+        InterlockedExchange(&sh->tooltipAnchorWidth, static_cast<LONG>(anchorRect.right - anchorRect.left));
+        InterlockedExchange(&sh->tooltipAnchorHeight, static_cast<LONG>(anchorRect.bottom - anchorRect.top));
+        InterlockedExchange(&sh->tooltipVisible, 1);
+    }
+    else
+    {
+        InterlockedExchange(&sh->tooltipVisible, 0);
+    }
+    InterlockedIncrement(&sh->tooltipSeq);
+    if (m_hWakeEvent)
+        ::SetEvent(m_hWakeEvent);
 }
 
 void CWin11SlotReserve::Release()
@@ -322,8 +401,12 @@ void CWin11SlotReserve::Release()
         return;
 
     auto* sh = reinterpret_cast<TMReserveSharedLocal*>(m_pView);
+    InterlockedExchange(&sh->tooltipVisible, 0);
+    InterlockedIncrement(&sh->tooltipSeq);
     InterlockedExchange(&sh->enabled, 0);
     InterlockedIncrement(&sh->tmHeartbeat);
+    if (m_hWakeEvent)
+        ::SetEvent(m_hWakeEvent);
 
     for (int i = 0; i < 30; ++i)
     {

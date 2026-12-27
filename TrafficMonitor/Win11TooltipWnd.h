@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+class CWin11SlotReserve;
+
 class CWin11TooltipWnd
 {
 public:
@@ -15,6 +17,7 @@ public:
     CWin11TooltipWnd(const CWin11TooltipWnd&) = delete;
     CWin11TooltipWnd& operator=(const CWin11TooltipWnd&) = delete;
 
+    void SetSlotReserve(CWin11SlotReserve* p) { m_pSlotReserve = p; }
     void OnAnchorMouseMove(HWND hAnchor, HWND hTaskbar, UINT dpi, const std::wstring& text);
     void UpdateText(const std::wstring& text, HWND hAnchor, HWND hTaskbar, UINT dpi);
     void Hide();
@@ -55,5 +58,7 @@ private:
     bool m_lightTheme{ false };
     bool m_dwmRounded{ false };
     bool m_acrylicEnabled{ false };
+    CWin11SlotReserve* m_pSlotReserve{ nullptr };
+    bool m_usingNativeTooltip{ false };
     RECT m_lastRect{};
 };

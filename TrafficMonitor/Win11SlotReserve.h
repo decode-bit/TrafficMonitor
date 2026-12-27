@@ -1,5 +1,6 @@
 ﻿#pragma once
 #include <Windows.h>
+#include <string>
 
 // 与 TrafficMonitor.exe 同目录下的 TMTaskbarReserve.dll 配套的共享内存通信与加载协调封装。
 // 加载方式：由本外部进程直接调用系统导出 InitializeXamlDiagnosticsEx 注入 TAP，不使用 CreateRemoteThread。
@@ -28,12 +29,17 @@ public:
     // 读取模块通过 UIA 上报的目标任务栏「开始」按钮当前真实屏幕左边缘（用于左侧「靠近图标」模式精确对齐 Translation 后的位置）
     int GetStartLeftScreen() const;
 
+    // 原生 XAML ToolTip 状态与更新（由 explorer.exe 渲染，自动与 Win11 系统托盘提示保持 100% 同源）
+    bool IsNativeTooltipReady() const;
+    void UpdateNativeTooltip(bool visible, const std::wstring& text, const RECT& anchorRect);
+
 private:
     bool EnsureSharedMem();
     bool CheckDllAliveAndMaybeInject(DWORD trayPid);
 
     void* m_pView{ nullptr };
     HANDLE m_hMap{ nullptr };
+    HANDLE m_hWakeEvent{ nullptr };
     bool m_wasEnabled{ false };
     bool m_hasValidSlot{ false };   //是否已向模块写入过合法的 TM 屏幕槽位坐标
     LONG m_lastDllHb{ -1 };
