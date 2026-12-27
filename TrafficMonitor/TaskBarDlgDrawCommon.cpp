@@ -1,4 +1,6 @@
 ﻿#include "stdafx.h"
+#include <cfloat>
+#include <cmath>
 #include <unordered_map>
 #include "TaskBarDlgDrawCommon.h"
 #include "D2D1Support.h"
@@ -730,12 +732,8 @@ CD2D1DeviceContextWindowSupport::CD2D1DeviceContextHelper::CD2D1DeviceContextHel
 
 bool CD2D1DeviceContextWindowSupport::CD2D1DeviceContextHelper::HandleDeviceRecreationIfNecessary()
 {
-    if (m_need_recreate)
-    {
-        Reinitialize();
-        return std::exchange(m_need_recreate, false);
-    }
-    return false;
+    // 在 Reset 解绑旧目标后，由 RebindRenderTargetSurface 创建新的设备上下文。
+    return std::exchange(m_need_recreate, false);
 }
 
 auto CD2D1DeviceContextWindowSupport::CD2D1DeviceContextHelper::GetRawForeSolidColorBruch() noexcept
@@ -804,6 +802,11 @@ void CD2D1DeviceContextWindowSupport::CD2D1DeviceContextHelper::RebindRenderTarg
 
 void CD2D1DeviceContextWindowSupport::CD2D1DeviceContextHelper::Reset()
 {
+    // 位图和图标缓存仍可能持有设备上下文，先解除它对交换链后缓冲区的引用。
+    if (m_p_device_context)
+    {
+        m_p_device_context->SetTarget(nullptr);
+    }
     m_p_device_context.Reset();
     m_p_d2d_render_target_bitmap.Reset();
     m_p_foreground_color_brush.Reset();
@@ -850,10 +853,14 @@ void CD2D1DeviceContextWindowSupport::CDCompositionHelper::InitializeSwapChain(c
         TRAFFICMONITOR_ERROR_STR("Create swap chain for composition failed."));
 }
 
-void CD2D1DeviceContextWindowSupport::CDCompositionHelper::RebindSwapChain(Microsoft::WRL::ComPtr<IDXGISwapChain1> p_swap_chain1)
+void CD2D1DeviceContextWindowSupport::CDCompositionHelper::RebindSwapChain()
 {
-    m_p_visual->SetContent(p_swap_chain1.Get());
-    m_p_target->SetRoot(m_p_visual.Get());
+    ThrowIfFailed<CDCompositionException>(
+        m_p_visual->SetContent(m_p_swap_chain1.Get()),
+        TRAFFICMONITOR_ERROR_STR("Set dcomposition visual content failed."));
+    ThrowIfFailed<CDCompositionException>(
+        m_p_target->SetRoot(m_p_visual.Get()),
+        TRAFFICMONITOR_ERROR_STR("Set dcomposition target root failed."));
 }
 
 void CD2D1DeviceContextWindowSupport::CDCompositionHelper::ReinitializeDCompositionPart()
@@ -869,11 +876,6 @@ void CD2D1DeviceContextWindowSupport::CDCompositionHelper::ReinitializeDComposit
     ThrowIfFailed<CDCompositionException>(
         m_p_composition_device->CreateVisual(&m_p_visual),
         TRAFFICMONITOR_ERROR_STR("Create dcomposition visual failed."));
-}
-
-void CD2D1DeviceContextWindowSupport::CDCompositionHelper::ReinitializeD3D10Device1Part()
-{
-    InitializeSwapChain(m_size);
 }
 
 CD2D1DeviceContextWindowSupport::CDCompositionHelper::CDCompositionHelper(CDCompositionDevice& ref_dcomposition_device, CD3D10Device1& ref_d3d10_device1, HWND hwnd)
@@ -897,40 +899,33 @@ void CD2D1DeviceContextWindowSupport::CDCompositionHelper::OnDeviceRecreate(CD3D
 
 bool CD2D1DeviceContextWindowSupport::CDCompositionHelper::HandleDeviceRecreationIfNecessary()
 {
-    auto result = false;
     if (m_need_recreate_dcomposition_device)
     {
         ReinitializeDCompositionPart();
-        result |= std::exchange(m_need_recreate_dcomposition_device, false);
     }
-    if (m_need_recreate_d3d10_device1)
-    {
-        ReinitializeD3D10Device1Part();
-        result |= std::exchange(m_need_recreate_d3d10_device1, false);
-    }
-    return result;
+    // D3D 设备重建时，等 Resize 释放旧绘图目标后再按新尺寸创建交换链。
+    return std::exchange(m_need_recreate_dcomposition_device, false) || m_need_recreate_d3d10_device1;
 }
 
 auto CD2D1DeviceContextWindowSupport::CDCompositionHelper::Resize(const D2D1_SIZE_U size)
     -> Microsoft::WRL::ComPtr<IDXGISurface>
 {
-    if (!m_p_swap_chain1 || m_size.height == 0 || m_size.width == 0)
+    if (!m_p_swap_chain1 || m_need_recreate_d3d10_device1 || m_size.width != size.width || m_size.height != size.height)
     {
+        if (m_p_swap_chain1)
+        {
+            // DirectComposition 仍可能引用旧缓冲区，解绑后重建交换链而不原地调整大小。
+            ThrowIfFailed<CDCompositionException>(
+                m_p_visual->SetContent(nullptr),
+                TRAFFICMONITOR_ERROR_STR("Clear dcomposition visual content failed."));
+            m_p_swap_chain1.Reset();
+        }
         InitializeSwapChain(size);
-    }
-    else
-    {
-        ThrowIfFailed<CDxgiException>(
-            m_p_swap_chain1->ResizeBuffers(
-                0,
-                size.width,
-                size.height,
-                DXGI_FORMAT_UNKNOWN,
-                0),
-            TRAFFICMONITOR_ERROR_STR("Resize composition swap chain failed."));
+        m_size = size;
+        m_need_recreate_d3d10_device1 = false;
     }
 
-    RebindSwapChain(m_p_swap_chain1);
+    RebindSwapChain();
 
     ComPtr<IDXGISurface> result{};
     ThrowIfFailed<CDxgiException>(
@@ -938,7 +933,6 @@ auto CD2D1DeviceContextWindowSupport::CDCompositionHelper::Resize(const D2D1_SIZ
             0,
             IID_PPV_ARGS(&result)),
         TRAFFICMONITOR_ERROR_STR("Get buffer from composition swap chain failed."));
-    m_size = size;
     return result;
 }
 
@@ -1129,6 +1123,7 @@ auto CD2D1DeviceContextWindowSupport::Resize(const D2D1_SIZE_U size)
     if (m_size.width != size.width || m_size.height != size.height || force_refresh)
     {
         m_d2d1_device_context_helper.Reset();
+        m_size = {}; // 重建失败时，即使尺寸未变也需要重新绑定绘图目标。
         auto nullable_p_render_target_surface =
             Dispatch<Microsoft::WRL::ComPtr<IDXGISurface>>(
                 {{DrawCommonHelper::RenderType::D2D1_WITH_DCOMPOSITION,
@@ -1268,6 +1263,11 @@ namespace TaskBarDlgUser32DrawTextHook
             if (text_length == 0)
             {
                 return User32DrawTextManager::CUSTOM_SUCCESS;
+            }
+            auto p_input_rect = std::get<lprc_index>(args_tuple);
+            if (p_input_rect == nullptr || ::IsRectEmpty(p_input_rect))
+            {
+                return (*p_original_function)(std::forward<DrawTextArgs>(draw_text_args)...);
             }
             // https://stackoverflow.com/questions/42221322/how-to-draw-text-with-transparency-using-gdi
             if (p_original_function)
@@ -1901,10 +1901,31 @@ CDC* CTaskBarDlgDrawCommon::GetDC()
 
 void CTaskBarDlgDrawCommon::GetTextExtent(const wchar_t* lpszString, int& w, int& h)
 {
-    CDC* pDC = GetDC();
-    CSize size = pDC->GetTextExtent(lpszString);
-    w = size.cx;
-    h = size.cy;
+    auto p_text_format = m_p_window_support ? m_p_window_support->GetTextFormat() : nullptr;
+    if (!p_text_format)
+    {
+        CSize size = GetDC()->GetTextExtent(lpszString);
+        w = size.cx;
+        h = size.cy;
+        return;
+    }
+
+    // 使用与 DrawWindowText 相同的字体，不限制布局大小，测量时保留末尾空格。
+    ComPtr<IDWriteTextLayout> p_text_layout{};
+    ThrowIfFailed<CDWriteException>(
+        CDWriteSupport::GetFactory()->CreateTextLayout(
+            lpszString,
+            static_cast<UINT32>(::wcslen(lpszString)),
+            p_text_format.Get(),
+            FLT_MAX, FLT_MAX,
+            &p_text_layout),
+        TRAFFICMONITOR_ERROR_STR("Function CreateTextLayout failed."));
+    DWRITE_TEXT_METRICS metrics{};
+    ThrowIfFailed<CDWriteException>(
+        p_text_layout->GetMetrics(&metrics),
+        TRAFFICMONITOR_ERROR_STR("Function GetMetrics failed."));
+    w = static_cast<int>(std::ceil(metrics.widthIncludingTrailingWhitespace));
+    h = static_cast<int>(std::ceil(metrics.height));
 }
 
 CTaskBarDlgDrawBuffer::CTaskBarDlgDrawBuffer(

@@ -118,6 +118,7 @@ BEGIN_MESSAGE_MAP(CTrafficMonitorDlg, CDialog)
     ON_MESSAGE(WM_TASKBAR_MENU_POPED_UP, &CTrafficMonitorDlg::OnTaskbarMenuPopedUp)
     ON_COMMAND(ID_SHOW_NET_SPEED, &CTrafficMonitorDlg::OnShowNetSpeed)
     ON_WM_QUERYENDSESSION()
+    ON_WM_ENDSESSION()
     ON_WM_PAINT()
     ON_MESSAGE(WM_DPICHANGED, &CTrafficMonitorDlg::OnDpichanged)
     ON_MESSAGE(WM_TASKBAR_WND_CLOSED, &CTrafficMonitorDlg::OnTaskbarWndClosed)
@@ -233,6 +234,7 @@ CString CTrafficMonitorDlg::GetMouseTipsInfo()
     //    tip_info += m_tBarDlg->GetTaskbarDebugString().c_str();
     //}
 
+    CCommon::TruncateToolTipText(tip_info);
     return tip_info;
 }
 
@@ -373,15 +375,16 @@ void CTrafficMonitorDlg::AutoSelect()
 {
     unsigned __int64 max_in_out_bytes{};
     unsigned __int64 in_out_bytes;
+    CSingleLock sync(&m_conn_critical, TRUE);
     //m_connection_selected = m_connections[0].index;
     m_connection_selected = 0;
     //自动选择连接时，查找已发送和已接收字节数之和最多的那个连接，并将其设置为当前查看的连接
     for (size_t i{}; i < m_connections.size(); i++)
     {
-        auto table = GetConnectIfTable(i);
-        if (table.dwOperStatus == IF_OPER_STATUS_OPERATIONAL)     //只选择网络状态为正常的连接
+        MIB_IF_ROW2 if_row;
+        if (GetConnectIfEntry(i, if_row) && if_row.OperStatus == IfOperStatusUp)     //只选择网络状态为正常的连接
         {
-            in_out_bytes = table.dwInOctets + table.dwOutOctets;
+            in_out_bytes = if_row.InOctets + if_row.OutOctets;
             if (in_out_bytes > max_in_out_bytes)
             {
                 max_in_out_bytes = in_out_bytes;
@@ -395,6 +398,8 @@ void CTrafficMonitorDlg::AutoSelect()
 
 void CTrafficMonitorDlg::IniConnection()
 {
+    //IniConnection会释放并重新创建m_pIfTable、重建m_connections，必须在主线程中调用，并且与监控线程互斥
+    CSingleLock sync(&m_conn_critical, TRUE);
     //为m_pIfTable开辟所需大小的内存
     free(m_pIfTable);
     m_dwSize = sizeof(MIB_IFTABLE);
@@ -485,6 +490,8 @@ void CTrafficMonitorDlg::IniConnection()
         m_connection_selected = 0;
     theApp.m_cfg_data.m_connection_name = GetConnection(m_connection_selected).description_2;
 
+    sync.Unlock();
+
     //根据已获取到的连接在菜单中添加相应项目
     IniConnectionMenu(theApp.m_main_menu.GetSubMenu(0)->GetSubMenu(0));      //向“选择网络连接”子菜单项添加项目
     IniConnectionMenu(theApp.m_main_menu_plugin.GetSubMenu(0)->GetSubMenu(0));      //向“选择网络连接”子菜单项添加项目
@@ -497,6 +504,7 @@ void CTrafficMonitorDlg::IniConnection()
 
 MIB_IFROW CTrafficMonitorDlg::GetConnectIfTable(int connection_index)
 {
+    CSingleLock sync(&m_conn_critical, TRUE);
     if (connection_index >= 0 && connection_index < static_cast<int>(m_connections.size()))
     {
         int index = m_connections[connection_index].index;
@@ -506,8 +514,20 @@ MIB_IFROW CTrafficMonitorDlg::GetConnectIfTable(int connection_index)
     return MIB_IFROW();
 }
 
+bool CTrafficMonitorDlg::GetConnectIfEntry(int connection_index, MIB_IF_ROW2& if_row)
+{
+    //通过接口索引只读取一个接口的数据。GetIfTable每次都会读取所有接口的统计数据，
+    //对于某些网卡（例如USB RNDIS设备），每次读取统计数据都会向设备发送请求
+    if_row = MIB_IF_ROW2();
+    if_row.InterfaceIndex = GetConnectIfTable(connection_index).dwIndex;
+    if (if_row.InterfaceIndex == 0)
+        return false;
+    return GetIfEntry2(&if_row) == NO_ERROR;
+}
+
 NetWorkConection CTrafficMonitorDlg::GetConnection(int connection_index)
 {
+    CSingleLock sync(&m_conn_critical, TRUE);
     if (connection_index >= 0 && connection_index < static_cast<int>(m_connections.size()))
         return m_connections[connection_index];
     else
@@ -1199,8 +1219,67 @@ static int GetMonitorTimerCount(int second)
 }
 
 
+#ifndef WITHOUT_TEMPERATURE
+static DWORD ReadHardwareSample(OpenHardwareMonitorApi::IOpenHardwareMonitor& monitor, bool reset, bool& success)
+{
+    __try
+    {
+        success = monitor.GetHardwareInfo(reset);
+        return ERROR_SUCCESS;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return GetExceptionCode();
+    }
+}
+
+bool CTrafficMonitorDlg::TrySampleHardware()
+{
+    if (GetTickCount64() < m_next_hardware_sample)
+        return false;
+
+    const bool recovering = m_next_hardware_sample != 0;
+    constexpr ULONGLONG hardware_retry_delay_ms = 10000;
+    bool success = false;
+    const DWORD exception = ReadHardwareSample(*theApp.m_pMonitor, recovering, success);
+    if (success)
+    {
+        m_next_hardware_sample = 0;
+        if (recovering)
+            CCommon::WriteLog("Hardware monitoring recovered", theApp.m_log_path.c_str());
+        return true;
+    }
+
+    m_next_hardware_sample = GetTickCount64() + hardware_retry_delay_ms;
+    if (!recovering)
+    {
+        try
+        {
+            CString error;
+            if (exception != ERROR_SUCCESS)
+                error.Format(L"Hardware monitoring sample failed (0x%08lX)", exception);
+            else
+                error.Format(L"Hardware monitoring sample failed: %s", OpenHardwareMonitorApi::GetErrorMessage().c_str());
+            CCommon::WriteLog(error, theApp.m_log_path.c_str());
+        }
+        catch (CMemoryException* error)
+        {
+            error->Delete();
+        }
+        catch (const std::bad_alloc&)
+        {
+            // 低内存时日志也可能写入失败，仍保留重试状态。
+        }
+    }
+    return false;
+}
+#endif
+
 void CTrafficMonitorDlg::DoMonitorAcquisition()
 {
+    //网络连接相关的数据（m_pIfTable、m_connections）可能被主线程中的IniConnection重建，这里加锁，直到网络部分处理完毕
+    CSingleLock net_sync(&m_conn_critical, TRUE);
+
     //获取网络连接速度
     int rtn{};
     auto getLfTable = [&]() {
@@ -1223,16 +1302,26 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
         }
     };
 
-    getLfTable();
-
+    bool connection_lost{};     //选中的连接已无法获取（例如接口已被移除）
     if (!theApp.m_cfg_data.m_select_all)        //获取当前选中连接的网速
     {
-        auto table = GetConnectIfTable(m_connection_selected);
-        m_in_bytes = table.dwInOctets;
-        m_out_bytes = table.dwOutOctets;
+        //只读取选中连接的数据，不再每次都调用GetIfTable读取所有接口的统计数据
+        MIB_IF_ROW2 if_row;
+        if (GetConnectIfEntry(m_connection_selected, if_row))
+        {
+            m_in_bytes = if_row.InOctets;
+            m_out_bytes = if_row.OutOctets;
+        }
+        else
+        {
+            m_in_bytes = 0;
+            m_out_bytes = 0;
+            connection_lost = (GetConnectIfTable(m_connection_selected).dwIndex != 0);
+        }
     }
     else        //获取全部连接的网速
     {
+        getLfTable();
         m_in_bytes = 0;
         m_out_bytes = 0;
         for (size_t i{}; i < m_connections.size(); i++)
@@ -1348,7 +1437,7 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
 
     if (rtn == ERROR_INSUFFICIENT_BUFFER)
     {
-        IniConnection();
+        InterlockedExchange(&m_ini_connection_pending, 1);  //由主线程重新初始化连接
         CString info = CCommon::LoadText(IDS_INSUFFICIENT_BUFFER);
         info.Replace(_T("<%cnt%>"), CCommon::IntToString(m_restart_cnt));
         CCommon::WriteLog(info, theApp.m_log_path.c_str());
@@ -1370,13 +1459,13 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
                 info.Replace(_T("<%cnt%>"), CCommon::IntToString(m_restart_cnt + 1));
                 CCommon::WriteLog(info, theApp.m_log_path.c_str());
             }
-            IniConnection();
+            InterlockedExchange(&m_ini_connection_pending, 1);  //由主线程重新初始化连接
             last_interface_num = interface_num;
         }
 
         string descr;
         descr = (const char*)GetConnectIfTable(m_connection_selected).bDescr;
-        if (descr != theApp.m_cfg_data.m_connection_name)
+        if (descr != theApp.m_cfg_data.m_connection_name || connection_lost)
         {
             //写入额外的调试信息
             if (theApp.m_debug_log)
@@ -1390,12 +1479,14 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
                 CCommon::WriteLog(log_str, (theApp.m_config_dir + L".\\connections.log").c_str());
             }
 
-            IniConnection();
+            InterlockedExchange(&m_ini_connection_pending, 1);  //由主线程重新初始化连接
             CString info = CCommon::LoadText(IDS_CONNECTION_NOT_MATCH);
             info.Replace(_T("<%cnt%>"), CCommon::IntToString(m_restart_cnt));
             CCommon::WriteLog(info, theApp.m_log_path.c_str());
         }
     }
+
+    net_sync.Unlock();
 
     bool lite_version = false;
 #ifdef WITHOUT_TEMPERATURE
@@ -1403,7 +1494,9 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
 #endif
 
     bool cpu_freq_acquired = false;
-    bool gpu_usage_acquired = false;
+    int gpu_usage = -1;
+    int hdd_usage = -1;
+    float cpu_freq = theApp.m_cpu_freq;
     m_get_disk_usage_by_pdh = false;
 
     //获取CPU使用率
@@ -1412,18 +1505,13 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
     //获取CPU频率
     //if (lite_version || is_arm64ec || !theApp.m_general_data.IsHardwareEnable(HI_CPU))
     //{
-    if (m_cpu_freq_helper.GetCpuFreq(theApp.m_cpu_freq))
+    if (m_cpu_freq_helper.GetCpuFreq(cpu_freq))
         cpu_freq_acquired = true;
     //}
 
     //获取GPU利用率
-    if (lite_version /*|| is_arm64ec*/ || !theApp.m_general_data.IsHardwareEnable(HI_GPU))
-    {
-        if (m_gpu_usage_helper.GetGpuUsage(theApp.m_gpu_usage))
-            gpu_usage_acquired = true;
-        else
-            theApp.m_gpu_usage = -1;
-    }
+    if (lite_version || !theApp.m_general_data.IsHardwareEnable(HI_GPU))
+        m_gpu_usage_helper.GetGpuUsage(gpu_usage);
 
     //获取硬盘利用率
     if (lite_version /*|| is_arm64ec*/ || !theApp.m_general_data.IsHardwareEnable(HI_HDD))
@@ -1448,10 +1536,10 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
                 }
             }
         }
-        if (m_disk_usage_helper.GetDiskUsage(disk_index, theApp.m_hdd_usage))
+        if (m_disk_usage_helper.GetDiskUsage(disk_index, hdd_usage))
             m_get_disk_usage_by_pdh = true;
         else
-            theApp.m_hdd_usage = -1;
+            hdd_usage = -1;
     }
 
     //获取内存利用率
@@ -1463,43 +1551,29 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
     theApp.m_total_memory = static_cast<int>(statex.ullTotalPhys / 1024);
 
 #ifndef WITHOUT_TEMPERATURE
-    //获取温度
-    if (IsTemperatureNeeded() && theApp.m_pMonitor != nullptr)
+    // 采样失败或等待重试时，将本轮传感器读数标为不可用。
+    float cpu_temperature = -1;
+    float gpu_temperature = -1;
+    float hdd_temperature = -1;
+    float main_board_temperature = -1;
+    if (!cpu_freq_acquired)
+        cpu_freq = -1;
+
+    if (CSingleLock sync(&theApp.m_minitor_lib_critical);
+        IsTemperatureNeeded() && sync.Lock() && theApp.m_pMonitor != nullptr && TrySampleHardware())
     {
-        CSingleLock sync(&theApp.m_minitor_lib_critical, TRUE);
-        CString error_info = CCommon::LoadText(IDS_HARDWARE_INFO_ACQUIRE_FAILED_ERROR);
-
-        auto getHardwareInfo = [&]() {
-            __try
-            {
-                theApp.m_pMonitor->GetHardwareInfo();
-            }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                AfxMessageBox(error_info, MB_ICONERROR | MB_OK);
-            }
-        };
-
-        getHardwareInfo();
-        auto monitor_error_message{ OpenHardwareMonitorApi::GetErrorMessage() };
-        if (!monitor_error_message.empty())
-        {
-            AfxMessageBox(monitor_error_message.c_str(), MB_ICONERROR | MB_OK);
-        }
-        //theApp.m_cpu_temperature = theApp.m_pMonitor->CpuTemperature();
-        theApp.m_gpu_temperature = theApp.m_pMonitor->GpuTemperature();
-        //theApp.m_hdd_temperature = theApp.m_pMonitor->HDDTemperature();
-        theApp.m_main_board_temperature = theApp.m_pMonitor->MainboardTemperature();
-        if (!gpu_usage_acquired)
-            theApp.m_gpu_usage = theApp.m_pMonitor->GpuUsage();
+        gpu_temperature = theApp.m_pMonitor->GpuTemperature();
+        main_board_temperature = theApp.m_pMonitor->MainboardTemperature();
+        if (theApp.m_general_data.IsHardwareEnable(HI_GPU))
+            gpu_usage = theApp.m_pMonitor->GpuUsage();
         if (!cpu_freq_acquired)
-            theApp.m_cpu_freq = theApp.m_pMonitor->CpuFreq();
+            cpu_freq = theApp.m_pMonitor->CpuFreq();
         //获取CPU温度
         if (!theApp.m_pMonitor->AllCpuTemperature().empty())
         {
             if (theApp.m_general_data.cpu_core_name == CCommon::LoadText(IDS_AVREAGE_TEMPERATURE).GetString())  //如果选择了平均温度
             {
-                theApp.m_cpu_temperature = theApp.m_pMonitor->CpuTemperature();
+                cpu_temperature = theApp.m_pMonitor->CpuTemperature();
             }
             else
             {
@@ -1509,12 +1583,8 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
                     iter = theApp.m_pMonitor->AllCpuTemperature().begin();
                     theApp.m_general_data.cpu_core_name = iter->first;
                 }
-                theApp.m_cpu_temperature = iter->second;
+                cpu_temperature = iter->second;
             }
-        }
-        else
-        {
-            theApp.m_cpu_temperature = -1;
         }
         //获取硬盘温度
         if (!theApp.m_pMonitor->AllHDDTemperature().empty())
@@ -1525,11 +1595,7 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
                 iter = theApp.m_pMonitor->AllHDDTemperature().begin();
                 theApp.m_general_data.hard_disk_name = iter->first;
             }
-            theApp.m_hdd_temperature = iter->second;
-        }
-        else
-        {
-            theApp.m_hdd_temperature = -1;
+            hdd_temperature = iter->second;
         }
         //获取硬盘利用率
         if (!m_get_disk_usage_by_pdh)
@@ -1542,15 +1608,22 @@ void CTrafficMonitorDlg::DoMonitorAcquisition()
                     iter = theApp.m_pMonitor->AllHDDUsage().begin();
                     theApp.m_general_data.hard_disk_name = iter->first;
                 }
-                theApp.m_hdd_usage = iter->second;
-            }
-            else
-            {
-                theApp.m_hdd_usage = -1;
+                hdd_usage = iter->second;
             }
         }
     }
 #endif
+
+    // 采样完成后再更新显示读数，避免重绘读到采样中的临时值。
+#ifndef WITHOUT_TEMPERATURE
+    theApp.m_cpu_temperature = cpu_temperature;
+    theApp.m_gpu_temperature = gpu_temperature;
+    theApp.m_hdd_temperature = hdd_temperature;
+    theApp.m_main_board_temperature = main_board_temperature;
+#endif
+    theApp.m_cpu_freq = cpu_freq;
+    theApp.m_gpu_usage = gpu_usage;
+    theApp.m_hdd_usage = hdd_usage;
 
     //通知插件获取数据，以及向插件传递监控数据
     for (const auto& plugin_info : theApp.m_plugins.GetPlugins())
@@ -1632,6 +1705,9 @@ void CTrafficMonitorDlg::OnTimer(UINT_PTR nIDEvent)
     if (nIDEvent == MAIN_TIMER)
     {
         m_timer_cnt++;
+        //监控线程检测到连接变化时只设置标志，由主线程执行重新初始化
+        if (InterlockedExchange(&m_ini_connection_pending, 0) != 0)
+            IniConnection();
         if (m_first_start)      //这个if语句在程序启动后1秒执行
         {
             //将设置窗口置顶的处理放在这里是用于解决
@@ -2139,6 +2215,9 @@ void CTrafficMonitorDlg::OnLButtonDown(UINT nFlags, CPoint point)
 void CTrafficMonitorDlg::OnNetworkInfo()
 {
     // TODO: 在此添加命令处理程序代码
+    //没有选择“统计所有连接”时，监控时不会更新m_pIfTable，因此在显示前获取一次所有接口的数据
+    if (!theApp.m_cfg_data.m_select_all && GetIfTable(m_pIfTable, &m_dwSize, FALSE) == ERROR_INSUFFICIENT_BUFFER)
+        IniConnection();
     //弹出“连接详情”对话框
     CNetworkInfoDlg aDlg(m_connections, m_pIfTable->table, m_connection_selected);
     ////向CNetworkInfoDlg类传递自启动以来已发送和接收的字节数
@@ -2817,21 +2896,31 @@ void CTrafficMonitorDlg::OnShowNetSpeed()
 
 BOOL CTrafficMonitorDlg::OnQueryEndSession()
 {
-    if (!CDialog::OnQueryEndSession())
-        return FALSE;
+    // 未启用重启管理器支持时，CDialog 可能否决带 ENDSESSION_CLOSEAPP 的请求。
+    // 本程序无需用户确认，等系统确认结束会话后再保存数据。
+    return TRUE;
+}
 
-    // TODO:  在此添加专用的查询结束会话代码
-    theApp.SaveConfig();
-    theApp.SaveGlobalConfig();
-    SaveHistoryTrafficFull();  // 系统关机时使用完整保存，确保所有数据都保存
-    BackupHistoryTrafficFile();
 
-    if (theApp.m_debug_log)
+void CTrafficMonitorDlg::OnEndSession(BOOL bEnding)
+{
+    if (bEnding)
     {
-        CCommon::WriteLog(_T("TrafficMonitor进程已被终止，设置已保存。"), (theApp.m_config_dir + L".\\debug.log").c_str());
+        // 结束会话时避免因保存失败弹出提示框。
+        theApp.m_cannot_save_config_warning = false;
+        theApp.m_cannot_save_global_config_warning = false;
+        theApp.SaveConfig();
+        theApp.SaveGlobalConfig();
+        SaveHistoryTrafficFull();
+        BackupHistoryTrafficFile();
+
+        if (theApp.m_debug_log)
+        {
+            CCommon::WriteLog(_T("系统正在结束会话，已尝试保存设置和流量记录。"), (theApp.m_config_dir + L".\\debug.log").c_str());
+        }
     }
 
-    return TRUE;
+    CDialog::OnEndSession(bEnding);
 }
 
 
