@@ -283,9 +283,8 @@ public:
 protected:
     afx_msg LRESULT OnSettingsApplied(WPARAM wParam, LPARAM lParam);
 public:
-    CString BuildUnifiedTooltipInfo(const PublicSettingData& fmt_cfg) const;
+    CString BuildUnifiedTooltipInfo(const PublicSettingData& fmt_cfg, bool exclude_taskbar_shown) const;
     afx_msg void OnDisplaySettings();
-    afx_msg void OnTooltipSettings();
     afx_msg void OnLButtonUp(UINT nFlags, CPoint point);
     afx_msg void OnRefreshConnectionList();
 protected:

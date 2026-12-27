@@ -9,7 +9,6 @@
 #include "CAutoAdaptSettingsDlg.h"
 #include "DisplayTextSettingDlg.h"
 #include "SetItemOrderDlg.h"
-#include "TooltipItemsDlg.h"
 #include "WindowsSettingHelper.h"
 #include "TrafficMonitorDlg.h"
 #include "FileDialogEx.h"
@@ -246,7 +245,6 @@ BEGIN_MESSAGE_MAP(CTaskBarSettingsDlg, CTabDlg)
     ON_BN_CLICKED(IDC_UNIT_BYTE_RADIO, &CTaskBarSettingsDlg::OnBnClickedUnitByteRadio)
     ON_BN_CLICKED(IDC_UNIT_BIT_RADIO, &CTaskBarSettingsDlg::OnBnClickedUnitBitRadio)
     ON_BN_CLICKED(IDC_SHOW_TOOL_TIP_CHK, &CTaskBarSettingsDlg::OnBnClickedShowToolTipChk)
-    ON_BN_CLICKED(IDC_TOOLTIP_ITEMS_BUTTON, &CTaskBarSettingsDlg::OnBnClickedTooltipItemsButton)
     ON_BN_CLICKED(IDC_DEFAULT_STYLE_BUTTON, &CTaskBarSettingsDlg::OnBnClickedDefaultStyleButton)
     ON_WM_DESTROY()
     ON_BN_CLICKED(IDC_BROWSE_BUTTON, &CTaskBarSettingsDlg::OnBnClickedBrowseButton)
@@ -747,18 +745,6 @@ void CTaskBarSettingsDlg::OnBnClickedShowToolTipChk()
 }
 
 
-void CTaskBarSettingsDlg::OnBnClickedTooltipItemsButton()
-{
-    GeneralSettingData& gen = m_pGeneralData ? *m_pGeneralData : theApp.m_general_data;
-    CTooltipItemsDlg dlg(gen.tooltip_items, gen.tooltip_item_order, this);
-    if (dlg.DoModal() == IDOK)
-    {
-        gen.tooltip_items = dlg.GetTooltipItems();
-        gen.tooltip_item_order = dlg.GetItemOrder();
-    }
-}
-
-
 void CTaskBarSettingsDlg::OnBnClickedDefaultStyleButton()
 {
     // TODO: 在此添加控件通知处理程序代码
@@ -868,11 +854,15 @@ void CTaskBarSettingsDlg::OnBnClickedSetOrderButton()
     dlg.SetItemOrder(m_data.item_order.GetItemOrderConst());
     dlg.SetDisplayItem(m_data.display_item);
     dlg.SetPluginDisplayItem(m_data.plugin_display_item);
+    dlg.SetTooltipDisplayItem(m_data.tooltip_display_item);
+    dlg.SetTooltipPluginDisplayItem(m_data.tooltip_plugin_item);
     if (dlg.DoModal() == IDOK)
     {
         m_data.item_order.SetOrder(dlg.GetItemOrder());
         m_data.display_item = dlg.GetDisplayItem();
         m_data.plugin_display_item = dlg.GetPluginDisplayItem();
+        m_data.tooltip_display_item = dlg.GetTooltipDisplayItem();
+        m_data.tooltip_plugin_item = dlg.GetTooltipPluginDisplayItem();
     }
 }
 

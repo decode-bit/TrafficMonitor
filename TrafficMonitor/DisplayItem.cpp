@@ -126,7 +126,7 @@ std::wstring CommonDisplayItem::DefaultString(bool is_main_window) const
             break;
         case TDI_GPU_MEMORY:
         case TDI_GPU_MEMORY_PERCENT:
-            default_text = L"VRAM: ";
+            default_text = CCommon::LoadText(L"TXT_VRAM", _T(": ")).GetString();
             break;
         case TDI_CPU:
             default_text = _T("CPU: ");

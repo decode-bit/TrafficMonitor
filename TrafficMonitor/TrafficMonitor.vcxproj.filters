@@ -439,9 +439,6 @@
     <ClInclude Include="SetItemOrderDlg.h">
       <Filter>源文件和头文件\对话框类\选项设置对话框\SetItemOrderDlg</Filter>
     </ClInclude>
-    <ClInclude Include="TooltipItemsDlg.h">
-      <Filter>源文件和头文件\对话框类\选项设置对话框\SetItemOrderDlg</Filter>
-    </ClInclude>
     <ClInclude Include="..\include\PluginInterface.h">
       <Filter>源文件和头文件\头文件</Filter>
     </ClInclude>
@@ -748,9 +745,6 @@
       <Filter>源文件和头文件\公共的类\TaskbarItemOrderHelper</Filter>
     </ClCompile>
     <ClCompile Include="SetItemOrderDlg.cpp">
-      <Filter>源文件和头文件\对话框类\选项设置对话框\SetItemOrderDlg</Filter>
-    </ClCompile>
-    <ClCompile Include="TooltipItemsDlg.cpp">
       <Filter>源文件和头文件\对话框类\选项设置对话框\SetItemOrderDlg</Filter>
     </ClCompile>
     <ClCompile Include="PluginManager.cpp">

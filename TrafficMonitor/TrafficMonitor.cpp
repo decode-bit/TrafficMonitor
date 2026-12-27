@@ -81,20 +81,6 @@ void CTrafficMonitorApp::LoadConfig()
     m_general_data.cpu_core_name = ini.GetString(L"general", L"cpu_core_name", L"Core Average");
     m_general_data.gpu_adapter = ini.GetString(L"general", L"gpu_adapter", L"");
     m_general_data.hardware_monitor_item = ini.GetInt(L"general", L"hardware_monitor_item", 0);
-    m_general_data.tooltip_items = static_cast<unsigned int>(ini.GetInt(L"general", L"tooltip_items", static_cast<int>(TTI_DEFAULT_MASK)));
-    {
-        std::wstring order_str = ini.GetString(L"general", L"tooltip_item_order", L"");
-        std::vector<std::wstring> parts;
-        CCommon::StringSplit(order_str, L',', parts);
-        std::vector<int> parsed;
-        parsed.reserve(parts.size());
-        for (const auto& p : parts)
-        {
-            if (!p.empty())
-                parsed.push_back(_wtoi(p.c_str()));
-        }
-        m_general_data.tooltip_item_order = NormalizeTooltipItemOrder(parsed);
-    }
     std::vector<std::wstring> connections_hide;
     ini.GetStringList(L"general", L"connections_hide", connections_hide, std::vector<std::wstring>{});
     m_general_data.connections_hide.FromVector(connections_hide);
@@ -188,6 +174,7 @@ void CTrafficMonitorApp::LoadConfig()
     m_taskbar_data.specify_each_item_color = ini.GetBool(L"task_bar", L"specify_each_item_color", false);
     //m_cfg_data.m_tbar_show_cpu_memory = ini.GetBool(_T("task_bar"), _T("task_bar_show_cpu_memory"), false);
     m_taskbar_data.display_item.FromInt(ini.GetInt(L"task_bar", L"tbar_display_item", DisplayItemSet{ TDI_UP, TDI_DOWN }.ToInt()));
+    m_taskbar_data.tooltip_display_item.FromInt(ini.GetInt(L"task_bar", L"tbar_tooltip_display_item", GetDefaultTooltipDisplayItems().ToInt()));
     m_taskbar_data.show_taskbar_wnd_in_secondary_display = ini.GetBool(L"task_bar", L"show_taskbar_wnd_in_secondary_display", false);
     m_taskbar_data.secondary_display_index = ini.GetInt(L"task_bar", L"secondary_display_index", 0);
 
@@ -274,6 +261,21 @@ void CTrafficMonitorApp::LoadConfig()
     m_taskbar_data.item_order.Init();
     m_taskbar_data.item_order.FromString(ini.GetString(L"task_bar", L"item_order", L""));
     m_taskbar_data.plugin_display_item.FromString(ini.GetString(L"task_bar", L"plugin_display_item", L""));
+    {
+        std::wstring tooltip_plugin_str;
+        if (ini.GetString(L"task_bar", L"tbar_tooltip_plugin_item", tooltip_plugin_str))
+        {
+            m_taskbar_data.tooltip_plugin_item.FromString(tooltip_plugin_str);
+        }
+        else
+        {
+            for (const auto& pi : m_plugins.GetPluginItems())
+            {
+                if (pi != nullptr)
+                    m_taskbar_data.tooltip_plugin_item.SetStrContained(pi->GetItemId(), true);
+            }
+        }
+    }
     m_taskbar_data.auto_save_taskbar_color_settings_to_preset = ini.GetBool(L"task_bar", L"auto_save_taskbar_color_settings_to_preset", true);
 
     m_taskbar_data.show_netspeed_figure = ini.GetBool(L"task_bar", L"show_netspeed_figure", true);
@@ -320,17 +322,6 @@ void CTrafficMonitorApp::SaveConfig()
     ini.WriteString(L"general", L"cpu_core_name", m_general_data.cpu_core_name);
     ini.WriteString(L"general", L"gpu_adapter", m_general_data.gpu_adapter);
     ini.WriteInt(L"general", L"hardware_monitor_item", m_general_data.hardware_monitor_item);
-    ini.WriteInt(L"general", L"tooltip_items", static_cast<int>(m_general_data.tooltip_items));
-    {
-        std::vector<int> order = NormalizeTooltipItemOrder(m_general_data.tooltip_item_order);
-        std::wstring order_str;
-        for (size_t i = 0; i < order.size(); ++i)
-        {
-            if (i > 0) order_str += L',';
-            order_str += std::to_wstring(order[i]);
-        }
-        ini.WriteString(L"general", L"tooltip_item_order", order_str);
-    }
     ini.WriteStringList(L"general", L"connections_hide", m_general_data.connections_hide.ToVector());
 
     //主窗口设置
@@ -402,6 +393,7 @@ void CTrafficMonitorApp::SaveConfig()
     ini.WriteBool(L"task_bar", L"specify_each_item_color", m_taskbar_data.specify_each_item_color);
     //ini.WriteBool(L"task_bar", L"task_bar_show_cpu_memory", m_cfg_data.m_tbar_show_cpu_memory);
     ini.WriteInt(L"task_bar", L"tbar_display_item", m_taskbar_data.display_item.ToInt());
+    ini.WriteInt(L"task_bar", L"tbar_tooltip_display_item", m_taskbar_data.tooltip_display_item.ToInt());
     ini.SaveFontData(L"task_bar", m_taskbar_data.font);
     //ini.WriteBool(L"task_bar", L"task_bar_swap_up_down", m_taskbar_data.swap_up_down);
     ini.WriteBool(L"task_bar", L"show_taskbar_wnd_in_secondary_display", m_taskbar_data.show_taskbar_wnd_in_secondary_display);
@@ -443,6 +435,7 @@ void CTrafficMonitorApp::SaveConfig()
 
     ini.WriteString(L"task_bar", L"item_order", m_taskbar_data.item_order.ToString());
     ini.WriteString(L"task_bar", L"plugin_display_item", m_taskbar_data.plugin_display_item.ToString());
+    ini.WriteString(L"task_bar", L"tbar_tooltip_plugin_item", m_taskbar_data.tooltip_plugin_item.ToString());
     ini.WriteBool(L"task_bar", L"auto_save_taskbar_color_settings_to_preset", m_taskbar_data.auto_save_taskbar_color_settings_to_preset);
 
     ini.WriteBool(L"task_bar", L"show_netspeed_figure", m_taskbar_data.show_netspeed_figure);
@@ -861,7 +854,6 @@ void CTrafficMonitorApp::InitMenuResourse()
             CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_SHOW_MAIN_WND, FALSE, GetMenuIcon(IDI_MAIN_WINDOW));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_CHANGE_SKIN, FALSE, GetMenuIcon(IDI_SKIN));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_CHANGE_NOTIFY_ICON, FALSE, GetMenuIcon(IDI_NOTIFY));
-        CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_TOOLTIP_SETTINGS, FALSE, GetMenuIcon(IDI_ITEM));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_TRAFFIC_HISTORY, FALSE, GetMenuIcon(IDI_STATISTICS));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_PLUGIN_MANAGE, FALSE, GetMenuIcon(IDI_PLUGINS));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_OPTIONS, FALSE, GetMenuIcon(IDI_SETTINGS));
@@ -881,7 +873,6 @@ void CTrafficMonitorApp::InitMenuResourse()
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_NETWORK_INFO, FALSE, GetMenuIcon(IDI_INFO));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_TRAFFIC_HISTORY, FALSE, GetMenuIcon(IDI_STATISTICS));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_DISPLAY_SETTINGS, FALSE, GetMenuIcon(IDI_ITEM));
-        CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_TOOLTIP_SETTINGS, FALSE, GetMenuIcon(IDI_ITEM));
         //if (!m_win_version.IsWindows11OrLater())
         //    CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_SHOW_NOTIFY_ICON, FALSE, GetMenuIcon(IDI_NOTIFY));
         if (!m_win_version.IsWindows11OrLater())
@@ -890,7 +881,7 @@ void CTrafficMonitorApp::InitMenuResourse()
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_OPEN_TASK_MANAGER, FALSE, GetMenuIcon(IDI_TASK_MANAGER));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_OPTIONS2, FALSE, GetMenuIcon(IDI_SETTINGS));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_PLUGIN_MANAGE, FALSE, GetMenuIcon(IDI_PLUGINS));
-        CMenuIcon::AddIconToMenuItem(menu.GetSubMenu(0)->GetSafeHmenu(), 14, TRUE, GetMenuIcon(IDI_HELP));
+        CMenuIcon::AddIconToMenuItem(menu.GetSubMenu(0)->GetSafeHmenu(), 13, TRUE, GetMenuIcon(IDI_HELP));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_HELP, FALSE, GetMenuIcon(IDI_HELP));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_APP_ABOUT, FALSE, GetMenuIcon(IDR_MAINFRAME));
         CMenuIcon::AddIconToMenuItem(menu.GetSafeHmenu(), ID_APP_EXIT, FALSE, GetMenuIcon(IDI_EXIT));

@@ -15,12 +15,19 @@ public:
     void SetItemOrder(const std::vector<int>& item_order);
     const std::vector<int>& GetItemOrder() const;
 
-    //设置/获取显示项目
+    //设置/获取任务栏显示项目
     void SetDisplayItem(const DisplayItemSet& display_item);
     DisplayItemSet GetDisplayItem() const;
 
     void SetPluginDisplayItem(const StringSet& plugin_item);
     const StringSet& GetPluginDisplayItem() const;
+
+    //设置/获取鼠标提示显示项目
+    void SetTooltipDisplayItem(const DisplayItemSet& display_item);
+    DisplayItemSet GetTooltipDisplayItem() const;
+
+    void SetTooltipPluginDisplayItem(const StringSet& plugin_item);
+    const StringSet& GetTooltipPluginDisplayItem() const;
 
     // 对话框数据
 #ifdef AFX_DESIGN_TIME
@@ -29,19 +36,26 @@ public:
 
 private:
     CTaskbarItemOrderHelper m_item_order;   //显示项目的顺序
-    CCheckListBox m_list_ctrl;
-    DisplayItemSet m_display_item;        //要显示的内置项目
-    StringSet m_plugin_item;            //要显示的插件项目
+    CListCtrl m_list_ctrl;
+    CImageList m_row_height_img;
+    DisplayItemSet m_display_item;          //任务栏显示的内置项目
+    StringSet m_plugin_item;                //任务栏显示的插件项目
+    DisplayItemSet m_tooltip_display_item;  //鼠标提示显示的内置项目
+    StringSet m_tooltip_plugin_item;        //鼠标提示显示的插件项目
     std::vector<CommonDisplayItem> m_all_displayed_item;    //在列表中显示的所有项目
 
 protected:
     virtual void DoDataExchange(CDataExchange* pDX);    // DDX/DDV 支持
     void ShowItem();
+    int GetSelectedRow() const;
+    void SelectRow(int row);
     void EnableCtrl(int list_selected);
     void EnableDlgCtrl(UINT id, bool enable);
 
-    bool GetItemChecked(CommonDisplayItem item);
+    bool GetItemChecked(CommonDisplayItem item) const;
     void SaveItemChecked(CommonDisplayItem item, bool checked);
+    bool GetTooltipItemChecked(CommonDisplayItem item) const;
+    void SaveTooltipItemChecked(CommonDisplayItem item, bool checked);
 
     // 通过 CBaseDialog 继承
     virtual CString GetDialogName() const override;
@@ -52,7 +66,8 @@ public:
     afx_msg void OnBnClickedMoveUpButton();
     afx_msg void OnBnClickedMoveDownButton();
     afx_msg void OnBnClickedRestoreDefaultButton();
-    afx_msg void OnLbnSelchangeList1();
-    afx_msg void OnCheckChanged();
+    afx_msg void OnNMCustomdrawList1(NMHDR* pNMHDR, LRESULT* pResult);
+    afx_msg void OnNMClickList1(NMHDR* pNMHDR, LRESULT* pResult);
+    afx_msg void OnLvnItemchangedList1(NMHDR* pNMHDR, LRESULT* pResult);
     virtual void OnOK();
 };

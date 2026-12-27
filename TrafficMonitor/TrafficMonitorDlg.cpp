@@ -9,7 +9,6 @@
 #include "Test.h"
 #include "PluginManagerDlg.h"
 #include "SetItemOrderDlg.h"
-#include "TooltipItemsDlg.h"
 #include "WindowsSettingHelper.h"
 #include "PluginInfoDlg.h"
 #include "WIC.h"
@@ -131,7 +130,6 @@ BEGIN_MESSAGE_MAP(CTrafficMonitorDlg, CDialog)
     ON_COMMAND(ID_OPEN_TASK_MANAGER, &CTrafficMonitorDlg::OnOpenTaskManager)
     ON_MESSAGE(WM_SETTINGS_APPLIED, &CTrafficMonitorDlg::OnSettingsApplied)
     ON_COMMAND(ID_DISPLAY_SETTINGS, &CTrafficMonitorDlg::OnDisplaySettings)
-    ON_COMMAND(ID_TOOLTIP_SETTINGS, &CTrafficMonitorDlg::OnTooltipSettings)
     ON_WM_LBUTTONUP()
     ON_COMMAND(ID_REFRESH_CONNECTION_LIST, &CTrafficMonitorDlg::OnRefreshConnectionList)
     ON_MESSAGE(WM_TABLET_QUERYSYSTEMGESTURESTATUS, &CTrafficMonitorDlg::OnTabletQuerysystemgesturestatus)
@@ -144,7 +142,7 @@ BEGIN_MESSAGE_MAP(CTrafficMonitorDlg, CDialog)
 END_MESSAGE_MAP()
 
 
-CString CTrafficMonitorDlg::BuildUnifiedTooltipInfo(const PublicSettingData& fmt_cfg) const
+CString CTrafficMonitorDlg::BuildUnifiedTooltipInfo(const PublicSettingData& fmt_cfg, bool exclude_taskbar_shown) const
 {
     CString tip_info;
     auto appendLine = [&](const CString& line)
@@ -156,125 +154,170 @@ CString CTrafficMonitorDlg::BuildUnifiedTooltipInfo(const PublicSettingData& fmt
         tip_info += line;
     };
 
-    const unsigned int mask = theApp.m_general_data.tooltip_items;
-    const std::vector<int> order = NormalizeTooltipItemOrder(theApp.m_general_data.tooltip_item_order);
-    CString temp;
-    for (int id : order)
+    const bool is_main_window = (&fmt_cfg == &theApp.m_main_wnd_data);
+    auto getLabel = [&](CommonDisplayItem item) -> CString
     {
-        if ((mask & TooltipItemBit(id)) == 0)
-            continue;
-        temp.Empty();
-        switch (id)
+        std::wstring s = fmt_cfg.disp_str.GetConst(item);
+        if (s.empty())
+            s = item.DefaultString(is_main_window);
+        return CString(s.c_str());
+    };
+
+    std::set<ITMPlugin*> seen_plugin_tips;
+    const auto items = theApp.m_taskbar_data.item_order.GetAllDisplayItemsWithOrder();
+    CString temp;
+    for (const auto& item : items)
+    {
+        if (item.IsPlugin())
         {
-        case TTI_TODAY_TRAFFIC:
-            temp.Format(_T("%s: %s\r\n (%s: %s/%s: %s)"), CCommon::LoadText(IDS_TRAFFIC_USED_TODAY),
-                CCommon::KBytesToString((theApp.m_today_up_traffic + theApp.m_today_down_traffic) / 1024u),
-                CCommon::LoadText(IDS_UPLOAD), CCommon::KBytesToString(theApp.m_today_up_traffic / 1024u),
-                CCommon::LoadText(IDS_DOWNLOAD), CCommon::KBytesToString(theApp.m_today_down_traffic / 1024u));
+            IPluginItem* pi = item.PluginItem();
+            if (pi == nullptr)
+                continue;
+            const wchar_t* item_id = pi->GetItemId();
+            if (!theApp.m_taskbar_data.tooltip_plugin_item.Contains(item_id))
+                continue;
+            if (exclude_taskbar_shown && theApp.m_taskbar_data.plugin_display_item.Contains(item_id))
+                continue;
+
+            ITMPlugin* plugin = theApp.m_plugins.GetPluginByItem(pi);
+            const wchar_t* tip = plugin ? plugin->GetTooltipInfo() : nullptr;
+            if (tip != nullptr && tip[0] != L'\0')
+            {
+                if (seen_plugin_tips.insert(plugin).second)
+                {
+                    std::wstring ptip = tip;
+                    while (ptip.size() >= 2 && ptip[0] == L'\r' && ptip[1] == L'\n')
+                        ptip.erase(0, 2);
+                    if (!ptip.empty())
+                        appendLine(CString(ptip.c_str()));
+                }
+            }
+            else
+            {
+                temp.Format(_T("%s%s"), getLabel(item).GetString(), pi->GetItemValueText());
+                appendLine(temp);
+            }
+            continue;
+        }
+
+        const DisplayItem type = item.ItemType();
+        if (!theApp.m_taskbar_data.tooltip_display_item.Contains(type))
+            continue;
+        if (exclude_taskbar_shown && theApp.m_taskbar_data.display_item.Contains(type))
+            continue;
+
+        const CString label = getLabel(item);
+        temp.Empty();
+        switch (type)
+        {
+        case TDI_TODAY_TRAFFIC:
+        {
+            const CString up_lbl = getLabel(TDI_UP);
+            const CString dn_lbl = getLabel(TDI_DOWN);
+            temp.Format(_T("%s%s (%s%s / %s%s)"),
+                label.GetString(),
+                CCommon::KBytesToString((theApp.m_today_up_traffic + theApp.m_today_down_traffic) / 1024u).GetString(),
+                up_lbl.GetString(),
+                CCommon::KBytesToString(theApp.m_today_up_traffic / 1024u).GetString(),
+                dn_lbl.GetString(),
+                CCommon::KBytesToString(theApp.m_today_down_traffic / 1024u).GetString());
             appendLine(temp);
             break;
-        case TTI_UPLOAD_SPEED:
-            temp.Format(_T("%s: %s/s"), CCommon::LoadText(IDS_UPLOAD),
-                CCommon::DataSizeToString(theApp.m_out_speed, fmt_cfg));
+        }
+        case TDI_UP:
+            temp.Format(_T("%s%s/s"), label.GetString(), CCommon::DataSizeToString(theApp.m_out_speed, fmt_cfg).GetString());
             appendLine(temp);
             break;
-        case TTI_DOWNLOAD_SPEED:
-            temp.Format(_T("%s: %s/s"), CCommon::LoadText(IDS_DOWNLOAD),
-                CCommon::DataSizeToString(theApp.m_in_speed, fmt_cfg));
+        case TDI_DOWN:
+            temp.Format(_T("%s%s/s"), label.GetString(), CCommon::DataSizeToString(theApp.m_in_speed, fmt_cfg).GetString());
             appendLine(temp);
             break;
-        case TTI_CPU_USAGE:
+        case TDI_TOTAL_SPEED:
+            temp.Format(_T("%s%s/s"), label.GetString(), CCommon::DataSizeToString(theApp.m_in_speed + theApp.m_out_speed, fmt_cfg).GetString());
+            appendLine(temp);
+            break;
+        case TDI_CPU:
             if (theApp.m_cpu_usage >= 0)
             {
-                temp.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_CPU_USAGE), theApp.m_cpu_usage);
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::UsageToString(theApp.m_cpu_usage, fmt_cfg).GetString());
                 appendLine(temp);
             }
             break;
-        case TTI_MEMORY_USAGE:
-            temp.Format(_T("%s: %s/%s (%d %%)"), CCommon::LoadText(IDS_MEMORY_USAGE),
-                CCommon::KBytesToString(theApp.m_used_memory),
-                CCommon::KBytesToString(theApp.m_total_memory), theApp.m_memory_usage);
+        case TDI_MEMORY:
+            temp.Format(_T("%s%s/%s (%d %%)"), label.GetString(),
+                CCommon::KBytesToString(theApp.m_used_memory).GetString(),
+                CCommon::KBytesToString(theApp.m_total_memory).GetString(), theApp.m_memory_usage);
             appendLine(temp);
             break;
-        case TTI_CPU_FREQ:
+        case TDI_CPU_FREQ:
             if (theApp.m_cpu_freq > 0)
             {
-                temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_CPU_FREQ),
-                    CCommon::FreqToString(theApp.m_cpu_freq, fmt_cfg));
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::FreqToString(theApp.m_cpu_freq, fmt_cfg).GetString());
                 appendLine(temp);
             }
             break;
-        case TTI_GPU_USAGE:
+        case TDI_GPU_USAGE:
             if (theApp.m_gpu_usage >= 0)
             {
-                temp.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_GPU_USAGE), theApp.m_gpu_usage);
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::UsageToString(theApp.m_gpu_usage, fmt_cfg).GetString());
                 appendLine(temp);
             }
             break;
-        case TTI_GPU_MEMORY:
+        case TDI_GPU_MEMORY:
             if (theApp.m_vram.valid)
             {
                 CString vram_str;
                 vram_str.Format(_T("%.2f/%.2f%sGB"), theApp.m_vram.used / 1073741824.0,
                     theApp.m_vram.total / 1073741824.0, fmt_cfg.separate_value_unit_with_space ? _T(" ") : _T(""));
-                temp.Format(_T("%s: %s (%d %%)"), CCommon::LoadText(L"TXT_VRAM").GetString(),
+                temp.Format(_T("%s%s (%d %%)"), label.GetString(),
                     vram_str.GetString(), theApp.m_vram.Percent());
                 appendLine(temp);
             }
             break;
+        case TDI_GPU_MEMORY_PERCENT:
+            if (theApp.m_vram.valid)
+            {
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::UsageToString(theApp.m_vram.Percent(), fmt_cfg).GetString());
+                appendLine(temp);
+            }
+            break;
 #ifndef WITHOUT_TEMPERATURE
-        case TTI_CPU_TEMP:
+        case TDI_CPU_TEMP:
             if (IsTemperatureNeeded() && theApp.m_general_data.IsHardwareEnable(HI_CPU) && theApp.m_cpu_temperature > 0)
             {
-                temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_CPU_TEMPERATURE),
-                    CCommon::TemperatureToString(theApp.m_cpu_temperature, fmt_cfg));
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::TemperatureToString(theApp.m_cpu_temperature, fmt_cfg).GetString());
                 appendLine(temp);
             }
             break;
-        case TTI_GPU_TEMP:
+        case TDI_GPU_TEMP:
             if (IsTemperatureNeeded() && theApp.m_general_data.IsHardwareEnable(HI_GPU) && theApp.m_gpu_temperature > 0)
             {
-                temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_GPU_TEMPERATURE),
-                    CCommon::TemperatureToString(theApp.m_gpu_temperature, fmt_cfg));
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::TemperatureToString(theApp.m_gpu_temperature, fmt_cfg).GetString());
                 appendLine(temp);
             }
             break;
-        case TTI_HDD_TEMP:
+        case TDI_HDD_TEMP:
             if (IsTemperatureNeeded() && theApp.m_general_data.IsHardwareEnable(HI_HDD) && theApp.m_hdd_temperature > 0)
             {
-                temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_HDD_TEMPERATURE),
-                    CCommon::TemperatureToString(theApp.m_hdd_temperature, fmt_cfg));
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::TemperatureToString(theApp.m_hdd_temperature, fmt_cfg).GetString());
                 appendLine(temp);
             }
             break;
-        case TTI_MAINBOARD_TEMP:
+        case TDI_MAIN_BOARD_TEMP:
             if (IsTemperatureNeeded() && theApp.m_general_data.IsHardwareEnable(HI_MBD) && theApp.m_main_board_temperature > 0)
             {
-                temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_MAINBOARD_TEMPERATURE),
-                    CCommon::TemperatureToString(theApp.m_main_board_temperature, fmt_cfg));
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::TemperatureToString(theApp.m_main_board_temperature, fmt_cfg).GetString());
                 appendLine(temp);
             }
             break;
 #endif
-        case TTI_HDD_USAGE:
+        case TDI_HDD_USAGE:
             if (theApp.m_hdd_usage >= 0)
             {
-                temp.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_HDD_USAGE), theApp.m_hdd_usage);
+                temp.Format(_T("%s%s"), label.GetString(), CCommon::UsageToString(theApp.m_hdd_usage, fmt_cfg).GetString());
                 appendLine(temp);
             }
             break;
-        case TTI_PLUGINS:
-        {
-            std::wstring plugin_tip = theApp.GetPlauginTooltipInfo();
-            if (tip_info.IsEmpty())
-            {
-                while (plugin_tip.size() >= 2 && plugin_tip[0] == L'\r' && plugin_tip[1] == L'\n')
-                    plugin_tip.erase(0, 2);
-            }
-            if (!plugin_tip.empty())
-                tip_info += plugin_tip.c_str();
-            break;
-        }
         default:
             break;
         }
@@ -287,7 +330,7 @@ CString CTrafficMonitorDlg::BuildUnifiedTooltipInfo(const PublicSettingData& fmt
 
 CString CTrafficMonitorDlg::GetMouseTipsInfo()
 {
-    CString tip_info = BuildUnifiedTooltipInfo(theApp.m_main_wnd_data);
+    CString tip_info = BuildUnifiedTooltipInfo(theApp.m_main_wnd_data, false);
     CCommon::TruncateToolTipText(tip_info);
     return tip_info;
 }
@@ -729,7 +772,7 @@ void CTrafficMonitorDlg::ShowNotifyTip(const wchar_t* title, const wchar_t* mess
 
 void CTrafficMonitorDlg::UpdateNotifyIconTip()
 {
-    CString strTip = BuildUnifiedTooltipInfo(theApp.m_taskbar_data);
+    CString strTip = BuildUnifiedTooltipInfo(theApp.m_taskbar_data, false);
     CCommon::WStringCopy(m_ntIcon.szTip, 128, strTip);
     ::Shell_NotifyIcon(NIM_MODIFY, &m_ntIcon);
 }
@@ -806,7 +849,6 @@ void CTrafficMonitorDlg::_OnOptions(int tab, CWnd* pParent)
         optionsDlg.m_tab1_dlg.m_data = theApp.m_main_wnd_data;
         optionsDlg.m_tab2_dlg.m_data = theApp.m_taskbar_data;
         optionsDlg.m_tab3_dlg.m_data = theApp.m_general_data;
-        optionsDlg.m_tab2_dlg.m_pGeneralData = &optionsDlg.m_tab3_dlg.m_data;
         optionsDlg.m_tab1_dlg.m_text_disable = m_skin.GetLayoutInfo().no_label;
     }
 
@@ -3117,32 +3159,24 @@ void CTrafficMonitorDlg::OnDisplaySettings()
     dlg.SetItemOrder(theApp.m_taskbar_data.item_order.GetItemOrderConst());
     dlg.SetDisplayItem(theApp.m_taskbar_data.display_item);
     dlg.SetPluginDisplayItem(theApp.m_taskbar_data.plugin_display_item);
+    dlg.SetTooltipDisplayItem(theApp.m_taskbar_data.tooltip_display_item);
+    dlg.SetTooltipPluginDisplayItem(theApp.m_taskbar_data.tooltip_plugin_item);
     if (dlg.DoModal() == IDOK)
     {
         theApp.m_taskbar_data.item_order.SetOrder(dlg.GetItemOrder());
         theApp.m_taskbar_data.display_item = dlg.GetDisplayItem();
         theApp.m_taskbar_data.plugin_display_item = dlg.GetPluginDisplayItem();
-        //CloseTaskBarWnd();
-        //OpenTaskBarWnd();
-        if (IsTaskbarWndValid())
-            m_tBarDlg->WidthChanged();
-    }
-}
-
-
-void CTrafficMonitorDlg::OnTooltipSettings()
-{
-    CTooltipItemsDlg dlg(theApp.m_general_data.tooltip_items, theApp.m_general_data.tooltip_item_order, this);
-    if (dlg.DoModal() == IDOK)
-    {
-        theApp.m_general_data.tooltip_items = dlg.GetTooltipItems();
-        theApp.m_general_data.tooltip_item_order = dlg.GetItemOrder();
+        theApp.m_taskbar_data.tooltip_display_item = dlg.GetTooltipDisplayItem();
+        theApp.m_taskbar_data.tooltip_plugin_item = dlg.GetTooltipPluginDisplayItem();
         theApp.SaveConfig();
         UpdateNotifyIconTip();
         if (theApp.m_main_wnd_data.show_tool_tip && m_tool_tips.GetSafeHwnd() != NULL)
             m_tool_tips.UpdateTipText(GetMouseTipsInfo(), this);
         if (IsTaskbarWndValid())
+        {
+            m_tBarDlg->WidthChanged();
             m_tBarDlg->UpdateToolTips();
+        }
     }
 }
 

@@ -23,7 +23,6 @@ public:
 
     //选项设置数据
     TaskBarSettingData m_data;
-    GeneralSettingData* m_pGeneralData{ nullptr };
 
 	CWinVersionHelper m_win_version;        //当前Windows的版本
 
@@ -97,7 +96,6 @@ public:
     afx_msg void OnBnClickedUnitByteRadio();
     afx_msg void OnBnClickedUnitBitRadio();
     afx_msg void OnBnClickedShowToolTipChk();
-    afx_msg void OnBnClickedTooltipItemsButton();
     afx_msg void OnBnClickedDefaultStyleButton();
     afx_msg void OnDestroy();
     afx_msg void OnBnClickedBrowseButton();

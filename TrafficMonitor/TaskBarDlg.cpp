@@ -642,7 +642,7 @@ CString CTaskBarDlg::GetMouseTipsInfo()
 {
     CTrafficMonitorDlg* pMainWnd = CTrafficMonitorDlg::Instance();
     if (pMainWnd != nullptr)
-        return pMainWnd->BuildUnifiedTooltipInfo(theApp.m_taskbar_data);
+        return pMainWnd->BuildUnifiedTooltipInfo(theApp.m_taskbar_data, true);
     return CString();
 }
 
