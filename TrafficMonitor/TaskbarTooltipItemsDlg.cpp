@@ -59,29 +59,35 @@ void CTaskbarTooltipItemsDlg::BuildItemList()
         m_list_ctrl.AddString(label);
     };
 
-    // 固定分组顺序（显存合为唯一一项，不含 TDI_GPU_MEMORY_PERCENT）
+    // 与悬停提示保持一致的硬件分组顺序（网络 → CPU → 内存 → 显卡 → 硬盘 → 主板 → 插件）
     addItem(TDI_TODAY_TRAFFIC, CCommon::LoadText(IDS_TRAFFIC_USED_TODAY));
     addItem(TDI_UP, CCommon::LoadText(IDS_UPLOAD));
     addItem(TDI_DOWN, CCommon::LoadText(IDS_DOWNLOAD));
     addItem(TDI_TOTAL_SPEED, CCommon::LoadText(IDS_TOTAL_NET_SPEED));
-    addItem(TDI_CPU, CCommon::LoadText(IDS_CPU_USAGE));
-    addItem(TDI_MEMORY, CCommon::LoadText(IDS_MEMORY_USAGE));
-    addItem(TDI_CPU_FREQ, CCommon::LoadText(IDS_CPU_FREQ));
-    addItem(TDI_GPU_USAGE, CCommon::LoadText(IDS_GPU_USAGE));
-    addItem(TDI_GPU_MEMORY, CCommon::LoadText(L"TXT_VRAM"));
 
+    addItem(TDI_CPU, CCommon::LoadText(IDS_CPU_USAGE));
+    addItem(TDI_CPU_FREQ, CCommon::LoadText(IDS_CPU_FREQ));
 #ifndef WITHOUT_TEMPERATURE
     if (theApp.m_general_data.IsHardwareEnable(HI_CPU))
         addItem(TDI_CPU_TEMP, CCommon::LoadText(IDS_CPU_TEMPERATURE));
+#endif
+
+    addItem(TDI_MEMORY, CCommon::LoadText(IDS_MEMORY_USAGE));
+
+    addItem(TDI_GPU_USAGE, CCommon::LoadText(IDS_GPU_USAGE));
+    addItem(TDI_GPU_MEMORY, CCommon::LoadText(L"TXT_VRAM"));
+#ifndef WITHOUT_TEMPERATURE
     if (theApp.m_general_data.IsHardwareEnable(HI_GPU))
         addItem(TDI_GPU_TEMP, CCommon::LoadText(IDS_GPU_TEMPERATURE));
+#endif
+
+    addItem(TDI_HDD_USAGE, CCommon::LoadText(IDS_HDD_USAGE));
+#ifndef WITHOUT_TEMPERATURE
     if (theApp.m_general_data.IsHardwareEnable(HI_HDD))
         addItem(TDI_HDD_TEMP, CCommon::LoadText(IDS_HDD_TEMPERATURE));
     if (theApp.m_general_data.IsHardwareEnable(HI_MBD))
         addItem(TDI_MAIN_BOARD_TEMP, CCommon::LoadText(IDS_MAINBOARD_TEMPERATURE));
 #endif
-
-    addItem(TDI_HDD_USAGE, CCommon::LoadText(IDS_HDD_USAGE));
 
     for (const auto& pi : theApp.m_plugins.GetPluginItems())
     {

@@ -640,109 +640,190 @@ HWND CTaskBarDlg::FindTaskbarHandle(bool& is_scendary_display)
 
 CString CTaskBarDlg::GetMouseTipsInfo()
 {
-    CString tip_info;
-    auto appendLine = [&](const CString& line)
+    struct TipEntry
     {
-        if (line.IsEmpty())
+        CString full_line;
+        CString short_line;
+    };
+
+    CString tip_info;
+    auto appendBlock = [&](const CString& block)
+    {
+        if (block.IsEmpty())
             return;
         if (!tip_info.IsEmpty())
-            tip_info += _T("\r\n");
-        tip_info += line;
+            tip_info += _T("\r\n\r\n");
+        tip_info += block;
+    };
+
+    auto appendGroup = [&](const CString& header, const std::vector<TipEntry>& entries)
+    {
+        if (entries.empty())
+            return;
+        CString block;
+        if (entries.size() == 1)
+        {
+            block = entries[0].full_line;
+        }
+        else
+        {
+            block = header;
+            for (const auto& entry : entries)
+            {
+                block += _T("\r\n");
+                block += entry.short_line;
+            }
+        }
+        appendBlock(block);
     };
 
     const auto& tip_items = theApp.m_taskbar_data.tooltip_display_item;
-    CString temp;
+    const CString lbl_usage = CCommon::LoadText(L"TXT_TIP_LABEL_USAGE");
+    const CString lbl_freq = CCommon::LoadText(L"TXT_TIP_LABEL_FREQ");
+    const CString lbl_temp = CCommon::LoadText(L"TXT_TIP_LABEL_TEMP");
+    const CString lbl_today = CCommon::LoadText(L"TXT_TIP_LABEL_TODAY_TRAFFIC");
+    CString full_line, short_line;
 
+#ifndef WITHOUT_TEMPERATURE
+    CTrafficMonitorDlg* pMainWnd = CTrafficMonitorDlg::Instance();
+    const bool temp_needed = (pMainWnd != nullptr && pMainWnd->IsTemperatureNeeded());
+#endif
+
+    // 1. 网络
+    std::vector<TipEntry> net_entries;
     if (tip_items.Contains(TDI_TODAY_TRAFFIC))
     {
-        temp.Format(_T("%s: %s\r\n (%s: %s/%s: %s)"), CCommon::LoadText(IDS_TRAFFIC_USED_TODAY),
-            CCommon::KBytesToString((theApp.m_today_up_traffic + theApp.m_today_down_traffic) / 1024u),
-            CCommon::LoadText(IDS_UPLOAD), CCommon::KBytesToString(theApp.m_today_up_traffic / 1024u),
-            CCommon::LoadText(IDS_DOWNLOAD), CCommon::KBytesToString(theApp.m_today_down_traffic / 1024u)
-        );
-        appendLine(temp);
+        CString total_str = CCommon::KBytesToString((theApp.m_today_up_traffic + theApp.m_today_down_traffic) / 1024u);
+        CString up_str = CCommon::KBytesToString(theApp.m_today_up_traffic / 1024u);
+        CString down_str = CCommon::KBytesToString(theApp.m_today_down_traffic / 1024u);
+        full_line.Format(_T("%s: %s\r\n (%s: %s/%s: %s)"), CCommon::LoadText(IDS_TRAFFIC_USED_TODAY),
+            total_str.GetString(), CCommon::LoadText(IDS_UPLOAD), up_str.GetString(),
+            CCommon::LoadText(IDS_DOWNLOAD), down_str.GetString());
+        short_line.Format(_T("%s: %s\r\n (%s: %s/%s: %s)"), lbl_today.GetString(),
+            total_str.GetString(), CCommon::LoadText(IDS_UPLOAD), up_str.GetString(),
+            CCommon::LoadText(IDS_DOWNLOAD), down_str.GetString());
+        net_entries.push_back({ full_line, short_line });
     }
     if (tip_items.Contains(TDI_UP) && !IsItemShow(TDI_UP))
     {
-        temp.Format(_T("%s: %s/s"), CCommon::LoadText(IDS_UPLOAD),
+        full_line.Format(_T("%s: %s/s"), CCommon::LoadText(IDS_UPLOAD),
             CCommon::DataSizeToString(theApp.m_out_speed, theApp.m_taskbar_data));
-        appendLine(temp);
+        net_entries.push_back({ full_line, full_line });
     }
     if (tip_items.Contains(TDI_DOWN) && !IsItemShow(TDI_DOWN))
     {
-        temp.Format(_T("%s: %s/s"), CCommon::LoadText(IDS_DOWNLOAD),
+        full_line.Format(_T("%s: %s/s"), CCommon::LoadText(IDS_DOWNLOAD),
             CCommon::DataSizeToString(theApp.m_in_speed, theApp.m_taskbar_data));
-        appendLine(temp);
+        net_entries.push_back({ full_line, full_line });
     }
     if (tip_items.Contains(TDI_TOTAL_SPEED) && !IsItemShow(TDI_TOTAL_SPEED))
     {
-        temp.Format(_T("%s: %s/s"), CCommon::LoadText(IDS_TOTAL_NET_SPEED),
+        full_line.Format(_T("%s: %s/s"), CCommon::LoadText(IDS_TOTAL_NET_SPEED),
             CCommon::DataSizeToString(theApp.m_in_speed + theApp.m_out_speed, theApp.m_taskbar_data));
-        appendLine(temp);
+        net_entries.push_back({ full_line, full_line });
     }
+    appendGroup(CCommon::LoadText(L"TXT_TIP_GROUP_NET"), net_entries);
+
+    // 2. CPU
+    std::vector<TipEntry> cpu_entries;
     if (tip_items.Contains(TDI_CPU) && !IsItemShow(TDI_CPU))
     {
-        temp.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_CPU_USAGE), theApp.m_cpu_usage);
-        appendLine(temp);
-    }
-    if (tip_items.Contains(TDI_MEMORY))
-    {
-        temp.Format(_T("%s: %s/%s (%d %%)"), CCommon::LoadText(IDS_MEMORY_USAGE),
-            CCommon::KBytesToString(theApp.m_used_memory),
-            CCommon::KBytesToString(theApp.m_total_memory), theApp.m_memory_usage);
-        appendLine(temp);
+        full_line.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_CPU_USAGE), theApp.m_cpu_usage);
+        short_line.Format(_T("%s: %d %%"), lbl_usage.GetString(), theApp.m_cpu_usage);
+        cpu_entries.push_back({ full_line, short_line });
     }
     if (tip_items.Contains(TDI_CPU_FREQ) && !IsItemShow(TDI_CPU_FREQ) && theApp.m_cpu_freq > 0)
     {
-        temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_CPU_FREQ), CCommon::FreqToString(theApp.m_cpu_freq, theApp.m_taskbar_data));
-        appendLine(temp);
+        CString freq_str = CCommon::FreqToString(theApp.m_cpu_freq, theApp.m_taskbar_data);
+        full_line.Format(_T("%s: %s"), CCommon::LoadText(IDS_CPU_FREQ), freq_str.GetString());
+        short_line.Format(_T("%s: %s"), lbl_freq.GetString(), freq_str.GetString());
+        cpu_entries.push_back({ full_line, short_line });
     }
+#ifndef WITHOUT_TEMPERATURE
+    if (temp_needed && tip_items.Contains(TDI_CPU_TEMP) && theApp.m_general_data.IsHardwareEnable(HI_CPU) && !IsItemShow(TDI_CPU_TEMP) && theApp.m_cpu_temperature > 0)
+    {
+        CString temp_str = CCommon::TemperatureToString(theApp.m_cpu_temperature, theApp.m_taskbar_data);
+        full_line.Format(_T("%s: %s"), CCommon::LoadText(IDS_CPU_TEMPERATURE), temp_str.GetString());
+        short_line.Format(_T("%s: %s"), lbl_temp.GetString(), temp_str.GetString());
+        cpu_entries.push_back({ full_line, short_line });
+    }
+#endif
+    appendGroup(CCommon::LoadText(L"TXT_CPU"), cpu_entries);
+
+    // 3. 内存（单项合并为一行）
+    if (tip_items.Contains(TDI_MEMORY))
+    {
+        full_line.Format(_T("%s: %s/%s (%d %%)"), CCommon::LoadText(IDS_MEMORY_DISP),
+            CCommon::KBytesToString(theApp.m_used_memory),
+            CCommon::KBytesToString(theApp.m_total_memory), theApp.m_memory_usage);
+        appendBlock(full_line);
+    }
+
+    // 4. 显卡
+    std::vector<TipEntry> gpu_entries;
     if (tip_items.Contains(TDI_GPU_USAGE) && !IsItemShow(TDI_GPU_USAGE) && theApp.m_gpu_usage >= 0)
     {
-        temp.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_GPU_USAGE), theApp.m_gpu_usage);
-        appendLine(temp);
+        full_line.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_GPU_USAGE), theApp.m_gpu_usage);
+        short_line.Format(_T("%s: %d %%"), lbl_usage.GetString(), theApp.m_gpu_usage);
+        gpu_entries.push_back({ full_line, short_line });
     }
     if (tip_items.Contains(TDI_GPU_MEMORY) && !IsItemShow(TDI_GPU_MEMORY) && theApp.m_vram.valid)
     {
-        temp.Format(_T("%s: %.2f GB/%.2f GB (%d %%)"), CCommon::LoadText(L"TXT_VRAM").GetString(),
+        full_line.Format(_T("%s: %.2f GB/%.2f GB (%d %%)"), CCommon::LoadText(L"TXT_VRAM").GetString(),
             theApp.m_vram.used / 1073741824.0,
             theApp.m_vram.total / 1073741824.0,
             theApp.m_vram.Percent());
-        appendLine(temp);
+        gpu_entries.push_back({ full_line, full_line });
     }
 #ifndef WITHOUT_TEMPERATURE
-    CTrafficMonitorDlg* pMainWnd = CTrafficMonitorDlg::Instance();
-    if (pMainWnd != nullptr && pMainWnd->IsTemperatureNeeded())
+    if (temp_needed && tip_items.Contains(TDI_GPU_TEMP) && theApp.m_general_data.IsHardwareEnable(HI_GPU) && !IsItemShow(TDI_GPU_TEMP) && theApp.m_gpu_temperature > 0)
     {
-        if (tip_items.Contains(TDI_CPU_TEMP) && theApp.m_general_data.IsHardwareEnable(HI_CPU) && !IsItemShow(TDI_CPU_TEMP) && theApp.m_cpu_temperature > 0)
-        {
-            temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_CPU_TEMPERATURE), CCommon::TemperatureToString(theApp.m_cpu_temperature, theApp.m_taskbar_data));
-            appendLine(temp);
-        }
-        if (tip_items.Contains(TDI_GPU_TEMP) && theApp.m_general_data.IsHardwareEnable(HI_GPU) && !IsItemShow(TDI_GPU_TEMP) && theApp.m_gpu_temperature > 0)
-        {
-            temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_GPU_TEMPERATURE), CCommon::TemperatureToString(theApp.m_gpu_temperature, theApp.m_taskbar_data));
-            appendLine(temp);
-        }
-        if (tip_items.Contains(TDI_HDD_TEMP) && theApp.m_general_data.IsHardwareEnable(HI_HDD) && !IsItemShow(TDI_HDD_TEMP) && theApp.m_hdd_temperature > 0)
-        {
-            temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_HDD_TEMPERATURE), CCommon::TemperatureToString(theApp.m_hdd_temperature, theApp.m_taskbar_data));
-            appendLine(temp);
-        }
-        if (tip_items.Contains(TDI_MAIN_BOARD_TEMP) && theApp.m_general_data.IsHardwareEnable(HI_MBD) && !IsItemShow(TDI_MAIN_BOARD_TEMP) && theApp.m_main_board_temperature > 0)
-        {
-            temp.Format(_T("%s: %s"), CCommon::LoadText(IDS_MAINBOARD_TEMPERATURE), CCommon::TemperatureToString(theApp.m_main_board_temperature, theApp.m_taskbar_data));
-            appendLine(temp);
-        }
+        CString temp_str = CCommon::TemperatureToString(theApp.m_gpu_temperature, theApp.m_taskbar_data);
+        full_line.Format(_T("%s: %s"), CCommon::LoadText(IDS_GPU_TEMPERATURE), temp_str.GetString());
+        short_line.Format(_T("%s: %s"), lbl_temp.GetString(), temp_str.GetString());
+        gpu_entries.push_back({ full_line, short_line });
     }
 #endif
+    appendGroup(CCommon::LoadText(L"TXT_GPU"), gpu_entries);
+
+    // 5. 硬盘
+    std::vector<TipEntry> hdd_entries;
     if (tip_items.Contains(TDI_HDD_USAGE) && !IsItemShow(TDI_HDD_USAGE) && theApp.m_hdd_usage >= 0)
     {
-        temp.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_HDD_USAGE), theApp.m_hdd_usage);
-        appendLine(temp);
+        full_line.Format(_T("%s: %d %%"), CCommon::LoadText(IDS_HDD_USAGE), theApp.m_hdd_usage);
+        short_line.Format(_T("%s: %d %%"), lbl_usage.GetString(), theApp.m_hdd_usage);
+        hdd_entries.push_back({ full_line, short_line });
     }
+#ifndef WITHOUT_TEMPERATURE
+    if (temp_needed && tip_items.Contains(TDI_HDD_TEMP) && theApp.m_general_data.IsHardwareEnable(HI_HDD) && !IsItemShow(TDI_HDD_TEMP) && theApp.m_hdd_temperature > 0)
+    {
+        CString temp_str = CCommon::TemperatureToString(theApp.m_hdd_temperature, theApp.m_taskbar_data);
+        full_line.Format(_T("%s: %s"), CCommon::LoadText(IDS_HDD_TEMPERATURE), temp_str.GetString());
+        short_line.Format(_T("%s: %s"), lbl_temp.GetString(), temp_str.GetString());
+        hdd_entries.push_back({ full_line, short_line });
+    }
+#endif
+    appendGroup(CCommon::LoadText(IDS_HDD_DISP), hdd_entries);
 
-    // 插件项鼠标提示
+    // 6. 主板（单项合并为一行）
+#ifndef WITHOUT_TEMPERATURE
+    if (temp_needed && tip_items.Contains(TDI_MAIN_BOARD_TEMP) && theApp.m_general_data.IsHardwareEnable(HI_MBD) && !IsItemShow(TDI_MAIN_BOARD_TEMP) && theApp.m_main_board_temperature > 0)
+    {
+        full_line.Format(_T("%s: %s"), CCommon::LoadText(IDS_MAINBOARD_TEMPERATURE), CCommon::TemperatureToString(theApp.m_main_board_temperature, theApp.m_taskbar_data));
+        appendBlock(full_line);
+    }
+#endif
+
+    // 7. 插件项鼠标提示
+    CString plugin_block;
+    auto appendPluginLine = [&](const CString& line)
+    {
+        if (line.IsEmpty())
+            return;
+        if (!plugin_block.IsEmpty())
+            plugin_block += _T("\r\n");
+        plugin_block += line;
+    };
     std::vector<ITMPlugin*> seen_plugin_tips;
     for (const auto& pi : theApp.m_plugins.GetPluginItems())
     {
@@ -763,15 +844,16 @@ CString CTaskBarDlg::GetMouseTipsInfo()
                 while (ptip.size() >= 2 && ptip[0] == L'\r' && ptip[1] == L'\n')
                     ptip.erase(0, 2);
                 if (!ptip.empty())
-                    appendLine(CString(ptip.c_str()));
+                    appendPluginLine(CString(ptip.c_str()));
             }
         }
         else if (!theApp.m_taskbar_data.plugin_display_item.Contains(item_id))
         {
-            temp.Format(_T("%s: %s"), pi->GetItemName(), pi->GetItemValueText());
-            appendLine(temp);
+            full_line.Format(_T("%s: %s"), pi->GetItemName(), pi->GetItemValueText());
+            appendPluginLine(full_line);
         }
     }
+    appendBlock(plugin_block);
 
     if (tip_info.IsEmpty())
         tip_info = CCommon::LoadText(IDS_TRAFFICMONITOR);
