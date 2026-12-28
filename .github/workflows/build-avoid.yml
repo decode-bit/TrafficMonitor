@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 # Serialize runs so auto-incremented release tags can never collide on rapid pushes.
 concurrency:
@@ -12,6 +12,18 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  unit_test:
+    name: Pure Logic Unit Tests
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile and run GpuSelectionTest
+        shell: cmd
+        run: |
+          cl /nologo /std:c++17 /W4 /WX /utf-8 /EHsc tests\GpuSelectionTest.cpp /Fe:GpuSelectionTest.exe || exit /b 1
+          GpuSelectionTest.exe
+
   prepare_version:
     name: Resolve Next Version Tag
     runs-on: windows-2022
@@ -19,34 +31,41 @@ jobs:
       tag: ${{ steps.ver.outputs.tag }}
       prev_tag: ${{ steps.ver.outputs.prev_tag }}
     steps:
-      - name: Compute next v1.86.N-avoid tag
+      - uses: actions/checkout@v4
+      - name: Compute next v1.86.N-avoid tag and check stdafx.h VERSION
         id: ver
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          $headerMatch = Select-String -Path "TrafficMonitor/stdafx.h" -Pattern '#define\s+VERSION\s+L"([^"]+)"'
+          if (-not $headerMatch) {
+            throw "Unable to find VERSION in TrafficMonitor/stdafx.h"
+          }
+          $baseVer = $headerMatch.Matches[0].Groups[1].Value
+          $escapedBase = [regex]::Escape($baseVer)
           $raw = gh api "repos/$env:GITHUB_REPOSITORY/tags?per_page=100" --paginate --jq ".[].name" 2>$null
           $tags = @($raw | Where-Object { $_ -and $_.Trim() } | ForEach-Object { $_.Trim() })
           $maxN = 0
           foreach ($t in $tags) {
-            if ($t -match '^v1\.86\.(\d+)-avoid$') {
+            if ($t -match "^v$escapedBase\.(\d+)-avoid$") {
               $n = [int]$Matches[1]
               if ($n -gt $maxN) { $maxN = $n }
             }
           }
           $prevTag = ""
           if ($maxN -gt 0) {
-            $prevTag = "v1.86.$maxN-avoid"
-          } elseif ($tags -contains "v1.86-avoid") {
-            $prevTag = "v1.86-avoid"
+            $prevTag = "v$baseVer.$maxN-avoid"
+          } elseif ($tags -contains "v$baseVer-avoid") {
+            $prevTag = "v$baseVer-avoid"
           }
           $next = $maxN + 1
-          $tag = "v1.86.$next-avoid"
+          $tag = "v$baseVer.$next-avoid"
           while ($tags -contains $tag) {
             $next++
-            $tag = "v1.86.$next-avoid"
+            $tag = "v$baseVer.$next-avoid"
           }
-          Write-Output "Resolved next release tag: $tag (prev: $prevTag, existing v1.86.x-avoid tags: $($tags.Count))"
+          Write-Output "Resolved next release tag: $tag (base VERSION: $baseVer, prev: $prevTag, existing tags: $($tags.Count))"
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "prev_tag=$prevTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
@@ -56,11 +75,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: ilammy/msvc-dev-cmd@v1
-      - name: Compile TMTaskbarReserve.dll (/MT static CRT)
+      - name: Compile TMTaskbarReserve.dll (/MT static CRT, /guard:cf CFG, PDB)
         shell: cmd
         run: |
-          cl /nologo /EHsc /O2 /std:c++20 /utf-8 /MT /LD TMTaskbarReserve\TMTaskbarReserve.cpp TMTaskbarReserve\TMTaskbarReserve.def /Fe:TMTaskbarReserve.dll /Fo:TMTaskbarReserve\TMTaskbarReserve.obj /link ole32.lib oleaut32.lib runtimeobject.lib user32.lib advapi32.lib
-      - name: Verify DLL exports (hard gate)
+          cl /nologo /EHsc /O2 /std:c++20 /utf-8 /MT /guard:cf /Zi /LD TMTaskbarReserve\TMTaskbarReserve.cpp TMTaskbarReserve\TMTaskbarReserve.def /Fe:TMTaskbarReserve.dll /Fo:TMTaskbarReserve\TMTaskbarReserve.obj /Fd:TMTaskbarReserve\TMTaskbarReserve_vc.pdb /link /GUARD:CF /DEBUG /OPT:REF /OPT:ICF /PDB:TMTaskbarReserve.pdb ole32.lib oleaut32.lib runtimeobject.lib user32.lib advapi32.lib
+      - name: Verify DLL exports and Control Flow Guard (hard gate)
         shell: pwsh
         run: |
           python -c @"
@@ -71,6 +90,10 @@ jobs:
           nsec = struct.unpack_from('<H', data, coff+2)[0]
           osz = struct.unpack_from('<H', data, coff+16)[0]
           opt = coff + 20
+          magic = struct.unpack_from('<H', data, opt)[0]
+          assert magic == 0x20B, f'EXPECTED PE32+ (0x20B), GOT {hex(magic)}'
+          dll_chars = struct.unpack_from('<H', data, opt+70)[0]
+          assert (dll_chars & 0x4000) != 0, f'MISSING Control Flow Guard (0x4000) in DllCharacteristics={hex(dll_chars)}'
           exp_rva, _ = struct.unpack_from('<II', data, opt+112)
           assert exp_rva != 0, 'NO EXPORT TABLE - ABORT'
           secs = []
@@ -86,15 +109,23 @@ jobs:
           nn = struct.unpack_from('<I', data, eo+24)[0]
           nr = struct.unpack_from('<I', data, eo+32)[0]
           names = [data[r2o(struct.unpack_from('<I', data, r2o(nr)+k*4)[0]):].split(b'\x00')[0].decode() for k in range(nn)]
+          print('DLL_CHARACTERISTICS:', hex(dll_chars), '(GUARD_CF=OK)')
           print('EXPORTED:', names)
           assert 'DllGetClassObject' in names and 'DllCanUnloadNow' in names, 'MISSING COM EXPORTS'
-          print('EXPORT CHECK PASSED')
+          print('EXPORT & CFG CHECK PASSED')
           "@
       - name: Upload slot DLL artifact
         uses: actions/upload-artifact@v4
         with:
           name: TMTaskbarReserve-DLL
           path: TMTaskbarReserve.dll
+          retention-days: 30
+      - name: Upload slot DLL PDB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TMTaskbarReserve-PDB
+          path: TMTaskbarReserve.pdb
+          if-no-files-found: ignore
           retention-days: 30
 
   build_standard:
@@ -143,7 +174,8 @@ jobs:
           Copy-Item "slot_dll\TMTaskbarReserve.dll" $pkg
           if (Test-Path "$outDir\OpenHardwareMonitorApi.dll") { Copy-Item "$outDir\OpenHardwareMonitorApi.dll" $pkg }
           if (Test-Path "$outDir\LibreHardwareMonitorLib.dll") { Copy-Item "$outDir\LibreHardwareMonitorLib.dll" $pkg }
-          Copy-Item "TrafficMonitor\language" $pkg -Recurse -Force
+          Copy-Item "TrafficMonitor\language" (Join-Path $pkg "language") -Recurse -Force
+          Copy-Item "TrafficMonitor\skins" (Join-Path $pkg "skins") -Recurse -Force
           $zipFile = "TrafficMonitor-$env:RELEASE_TAG-Standard-x64.zip"
           Compress-Archive -Path "$pkg\*" -DestinationPath $zipFile -Force
           Get-Item $zipFile | Format-List Name, Length
@@ -153,6 +185,14 @@ jobs:
         with:
           name: TrafficMonitor-Standard-x64
           path: TrafficMonitor-*-Standard-x64.zip
+          retention-days: 30
+
+      - name: Upload Standard PDB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficMonitor-Standard-x64-PDB
+          path: Bin\x64\Release\*.pdb
+          if-no-files-found: ignore
           retention-days: 30
 
   build_lite:
@@ -194,7 +234,8 @@ jobs:
           Copy-Item "$outDir\TrafficMonitor.exe" $pkg
           Copy-Item "slot_dll\TMTaskbarReserve.dll" $pkg
           Get-ChildItem "$outDir\*.dll" -ErrorAction SilentlyContinue | Copy-Item -Destination $pkg
-          Copy-Item "TrafficMonitor\language" $pkg -Recurse -Force
+          Copy-Item "TrafficMonitor\language" (Join-Path $pkg "language") -Recurse -Force
+          Copy-Item "TrafficMonitor\skins" (Join-Path $pkg "skins") -Recurse -Force
           $zipFile = "TrafficMonitor-$env:RELEASE_TAG-Lite-x64.zip"
           Compress-Archive -Path "$pkg\*" -DestinationPath $zipFile -Force
           Get-Item $zipFile | Format-List Name, Length
@@ -206,11 +247,21 @@ jobs:
           path: TrafficMonitor-*-Lite-x64.zip
           retention-days: 30
 
+      - name: Upload Lite PDB Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrafficMonitor-Lite-x64-PDB
+          path: Bin\x64\Release (lite)\*.pdb
+          if-no-files-found: ignore
+          retention-days: 30
+
   publish_release:
     name: Publish Release Assets
     runs-on: windows-2022
-    if: ${{ always() && github.ref == 'refs/heads/master' && needs.prepare_version.result == 'success' && (needs.build_standard.result == 'success' || needs.build_lite.result == 'success') }}
-    needs: [ prepare_version, build_standard, build_lite ]
+    if: github.ref == 'refs/heads/master'
+    needs: [ unit_test, prepare_version, build_standard, build_lite ]
+    permissions:
+      contents: write
     env:
       RELEASE_TAG: ${{ needs.prepare_version.outputs.tag }}
     steps:
@@ -219,14 +270,12 @@ jobs:
           fetch-depth: 1
 
       - name: Download Standard Artifact
-        if: ${{ needs.build_standard.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: TrafficMonitor-Standard-x64
           path: dist
 
       - name: Download Lite Artifact
-        if: ${{ needs.build_lite.result == 'success' }}
         uses: actions/download-artifact@v4
         with:
           name: TrafficMonitor-Lite-x64
@@ -342,10 +391,14 @@ jobs:
           $notesText = ($lines -join "`n") + "`n"
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) $notesFile), $notesText, (New-Object System.Text.UTF8Encoding($false)))
 
+          $zips = @(Get-ChildItem "dist\*.zip" -File)
+          if ($zips.Count -ne 2) {
+            Write-Error ("Expected 2 release zip packages (Standard + Lite), got {0}" -f $zips.Count)
+            exit 1
+          }
           # Always create a brand-new tag + Release. Never edit or clobber an older release.
           gh release create $tag --target $env:GITHUB_SHA --title $title --notes-file $notesFile --latest
           if ($LASTEXITCODE -ne 0) { Write-Error "gh release create failed for $tag"; exit 1 }
-          $zips = Get-ChildItem "dist\*.zip"
           foreach ($z in $zips) {
             gh release upload $tag $z.FullName
             if ($LASTEXITCODE -ne 0) { Write-Error "gh release upload failed for $($z.Name)"; exit 1 }
