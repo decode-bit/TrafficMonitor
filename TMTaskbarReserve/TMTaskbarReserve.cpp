@@ -6,27 +6,25 @@
 //     本 DLL 不再使用 CreateRemoteThread 自加载、不在 DllMain 内自起注入线程，也不自调 InitializeXamlDiagnosticsEx。
 //     系统通过 DllGetClassObject -> IObjectWithSite::SetSite(IXamlDiagnostics*) 激活并启动工作线程。
 //
-// 设计原则（全程静态 Margin 零切换、零抽动、满溢双侧精准留白的原生槽位预留方案）：
+// 设计原则（静态对称 Margin + 自校准 IVirtualizingLayoutOverrides 作用域守卫，三全其美）：
 //   1. 永远不修改 TaskbarFrameRepeater 的 HorizontalAlignment，永远不修改单个 Taskbar.TaskListButton 的 MaxWidth。
 //   2. 永远不修改外层 Taskbar.TaskbarFrame 及其背景容器（磨砂背景全宽连续无断层）。
-//   3. 静态 Margin 排布策略（作用于按钮行容器 TaskbarFrameRepeater，稳态与开关窗口期间零属性切换、无交错波浪抽动）：
-//      - 不使用动态 Margin 切换，不使用 RenderTransform / Translation.X，不写入 SystemTrayExtent；
-//      - 【左停靠（mode == 1，主/副屏、贴边/靠近图标均通用）】：
-//          · Margin.Left  = TM 右缘 + 8 DIP 相对于任务栏左缘的宽度；
-//          · Margin.Right = -(nativePadDip - 8 DIP)（主屏 -49.5 DIP，副屏 -53.5 DIP），抵消原生右侧多余留白，
-//            满溢时两侧与 TM / 托盘均精准保留 8 DIP（200% = 16px）对称间距；
-//      - 【右停靠（mode == 0，主/副屏均通用）】：
-//          · Margin.Left  = 0；
-//          · Margin.Right 按 TM 左缘 - 8 DIP（且不超过托盘左缘 - 8 DIP）计算，满溢时精准贴齐左侧 8 DIP；
-//      - 【非 TM 屏】：保持纯原生 ClearValue(Margin)。
-//      - 注：因左停靠下 Margin.Right 为负值，状态机使用显式 bool hasAppliedMargin 标志而非 < 0 哨兵值。
+//   3. 零硬编码偏移、零硬编码 RVA、零动态 Margin 切换、零抽动、零空闲 CPU 旋转：
+//      - 对外层 TaskbarFrameRepeater 始终施加【严格对称】的静态 Margin（左停靠 Margin.Left == Margin.Right；
+//        右停靠保持 ClearValue），使空闲窗口按钮群严格位于屏幕物理正中（1920px / 4920px，0px 偏移）；
+//      - 通过 WinUI 2 公开接口 IVirtualizingLayoutOverrides（vtable slot 8/9: MeasureOverride / ArrangeOverride）
+//        挂载作用域守卫，仅在单次布局回调期间临时将自校准得到的 m_systemTrayExtent 设为目标值，返回前立即还原，
+//        并钳制 outSz->Width <= sz.Width 以防副屏负值触发 XAML LayoutClip 裁剪；
+//        TaskbarController 在布局外始终读到未修改的原生值，不产生重复失效循环，满溢时双侧精准保留 8 DIP（16px）间距；
+//      - 若未来系统版本变更导致元数据自校准或接口挂接失败，自动无缝退回方案 A 静态 Margin 兜底路径。
+//      - 注：因兜底路径下 Margin.Right 可能为负值，状态机使用显式 bool hasAppliedMargin 标志而非 < 0 哨兵值。
 //   4. 常数统一按 DIP 定义（像素值 = DIP * scale，scale = DPI / 96.0），支持多 DPI 屏幕。
 //   5. 线程与消息调度（消除超时 UAF、稳态零轮询）：
 //      - 执行通过绑定在各任务栏 UI 线程上的【常驻隐藏消息窗口（HWND_MESSAGE）】以 PostMessage 异步消息派发；
 //      - 所有跨线程任务均为【堆分配 + std::shared_ptr 自持生命周期】对象，任务参数绝不悬空；
 //      - 触发时机：【输入参数变化立即投递】 + 【2 秒低频兜底自检】；
 //        LayoutUpdated 事件仅用于唤醒 worker 刷新 UIA startLeftScreen 边界（供「靠近图标」模式使用），不触发属性切换。
-//   6. 关闭任务栏窗口、关闭 win11_slot_reserve 或 TM 退出：异步投递 Restore 注销事件并 ClearValue 全部本地值，恢复纯原生。
+//   6. 关闭任务栏窗口、关闭 win11_slot_reserve 或 TM 退出：异步投递 Restore 停用守卫、注销事件并 ClearValue 还原纯原生。
 
 #include <Windows.h>
 #include <oleauto.h>
@@ -51,6 +49,7 @@
 #include <winrt/Windows.UI.Composition.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.Xaml.Hosting.h>
+#include <winrt/Windows.UI.Xaml.Markup.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Controls.h>
 #include <winrt/Windows.UI.Xaml.Controls.Primitives.h>
@@ -518,6 +517,113 @@ namespace {
         }
     };
 
+    // ---------------- 自校准 IVirtualizingLayoutOverrides 作用域守卫 ----------------
+    // UUIDv5("Microsoft.UI.Xaml.Controls.IVirtualizingLayoutOverrides")
+    constexpr GUID kIidVirtualizingLayoutOverrides =
+        {0xd9996f1e, 0x62be, 0x515e, {0x84, 0x3d, 0x08, 0x35, 0x06, 0xdf, 0x3e, 0x7d}};
+
+    using LayoutOverrideFn = HRESULT (STDMETHODCALLTYPE*)(
+        void* self,
+        void* context,
+        winrt::Windows::Foundation::Size size,
+        winrt::Windows::Foundation::Size* returnValue);
+
+    struct LayoutOverrideSlot {
+        std::atomic<void*> ovSelf{nullptr};                  // IVirtualizingLayoutOverrides* 查找键
+        std::atomic<double*> extentPtr{nullptr};             // 自校准后的 &layout->m_systemTrayExtent
+        std::atomic<bool> active{false};
+        std::atomic<int> mode{0};                            // 1 = 左停靠，0 = 右停靠
+        std::atomic<double> leftModeReduceDip{0.0};          // mDip + (padDip - kRightTrayGapDip)
+        std::atomic<double> rightModeTargetDip{0.0};         // (trayRightPx - targetRightPx) / scale
+        std::atomic<double> rightModeMinFloorOffsetDip{0.0}; // padDip - kRightTrayGapDip
+        // 仅由该任务栏自身的 XAML UI 线程读写：
+        int reentrantDepth = 0;
+        double savedNativeDip = 0.0;
+    };
+
+    static constexpr int kMaxOverrideSlots = 8;
+    static LayoutOverrideSlot g_overrideSlots[kMaxOverrideSlots];
+    static std::mutex g_vtableHookMtx;
+    static std::atomic<bool> g_vtableHookInstalled{false};
+    static std::atomic<ptrdiff_t> g_calibratedExtentOffset{-1}; // 相对 ovSelf 的字节偏移
+    static LayoutOverrideFn g_origMeasureOverride = nullptr;
+    static LayoutOverrideFn g_origArrangeOverride = nullptr;
+
+    static bool SafeReadDouble(const void* addr, double& outVal) noexcept {
+        __try {
+            outVal = *reinterpret_cast<const double*>(addr);
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    static HRESULT RunWithScopedExtentOverride(void* self, void* ctx,
+        winrt::Windows::Foundation::Size sz, winrt::Windows::Foundation::Size* outSz,
+        LayoutOverrideFn origFn) noexcept {
+        if (!origFn) return E_FAIL;
+        LayoutOverrideSlot* matched = nullptr;
+        for (int i = 0; i < kMaxOverrideSlots; ++i) {
+            if (g_overrideSlots[i].ovSelf.load(std::memory_order_acquire) == self) {
+                matched = &g_overrideSlots[i];
+                break;
+            }
+        }
+        if (!matched || !matched->active.load(std::memory_order_acquire)) {
+            return origFn(self, ctx, sz, outSz);
+        }
+        double* extPtr = matched->extentPtr.load(std::memory_order_acquire);
+        if (!extPtr) {
+            return origFn(self, ctx, sz, outSz);
+        }
+        double curVal = 0.0;
+        if (!SafeReadDouble(extPtr, curVal) || !std::isfinite(curVal) || curVal < -500.0 || curVal > 10000.0) {
+            return origFn(self, ctx, sz, outSz);
+        }
+        if (matched->reentrantDepth == 0) {
+            matched->savedNativeDip = curVal;
+        }
+        double baseNative = matched->savedNativeDip;
+        double desiredDip = baseNative;
+        if (matched->mode.load(std::memory_order_relaxed) == 1) {
+            desiredDip = baseNative - matched->leftModeReduceDip.load(std::memory_order_relaxed);
+        } else {
+            double minSafe = baseNative - matched->rightModeMinFloorOffsetDip.load(std::memory_order_relaxed);
+            desiredDip = DMax(minSafe, matched->rightModeTargetDip.load(std::memory_order_relaxed));
+        }
+
+        struct ScopedExtentRestore {
+            LayoutOverrideSlot* slot;
+            double* ptr;
+            ScopedExtentRestore(LayoutOverrideSlot* s, double* p, double val) : slot(s), ptr(p) {
+                ++slot->reentrantDepth;
+                *ptr = val;
+            }
+            ~ScopedExtentRestore() {
+                if (--slot->reentrantDepth == 0) {
+                    *ptr = slot->savedNativeDip;
+                }
+            }
+        } guard(matched, extPtr, desiredDip);
+
+        HRESULT hr = origFn(self, ctx, sz, outSz);
+        // 防止副屏左停靠负 SystemTrayExtent 导致期望宽度大于对称 Margin 容器宽度时触发 XAML LayoutClip 裁剪
+        if (SUCCEEDED(hr) && outSz && sz.Width > 0.0f && std::isfinite(sz.Width) && outSz->Width > sz.Width) {
+            outSz->Width = sz.Width;
+        }
+        return hr;
+    }
+
+    static HRESULT STDMETHODCALLTYPE HookedMeasureOverride(void* self, void* ctx,
+        winrt::Windows::Foundation::Size sz, winrt::Windows::Foundation::Size* outSz) noexcept {
+        return RunWithScopedExtentOverride(self, ctx, sz, outSz, g_origMeasureOverride);
+    }
+
+    static HRESULT STDMETHODCALLTYPE HookedArrangeOverride(void* self, void* ctx,
+        winrt::Windows::Foundation::Size sz, winrt::Windows::Foundation::Size* outSz) noexcept {
+        return RunWithScopedExtentOverride(self, ctx, sz, outSz, g_origArrangeOverride);
+    }
+
     // ---------------- 任务栏绑定状态（shared_ptr 管理；原子状态跨线程安全，非原子字段只在指定线程访问） ----------------
     struct BarState {
         HWND hTray = nullptr;
@@ -546,9 +652,17 @@ namespace {
         // 仅由 UI 线程任务内读写（worker 绝不读写该字段）
         int lastAppliedMode = -1;                   // 上次施加的保护模式（0=右保护，1=左保护）
         Thickness origMargin{0, 0, 0, 0};           // 首次 ClearValue 后的原生 Margin
-        bool hasAppliedMargin = false;              // 是否已施加本地 Margin（因左停靠 Margin.Right 为负值，不能用 < 0 作哨兵）
+        bool hasAppliedMargin = false;              // 是否已施加本地 Margin（因兜底路径 Margin.Right 为负值，不能用 < 0 作哨兵）
         double lastAppliedMarginLeftDip = 0.0;      // Margin.Left 增量幂等缓存（DIP）
         double lastAppliedMarginRightDip = 0.0;     // Margin.Right 增量幂等缓存（DIP，允许为负）
+        int hookSlotIdx = -1;                       // g_overrideSlots 索引（-1 表示未挂接）
+        void* hookOvSelf = nullptr;                 // 绑定时的 IVirtualizingLayoutOverrides* 查找键
+        double* hookExtentPtr = nullptr;            // 自校准后的 &layout->m_systemTrayExtent
+        bool lastHookActive = false;
+        int lastHookMode = -1;
+        double lastHookParamDip = -99999.0;
+        bool hasCalibratedPad = false;
+        double calibratedPadDip = 0.0;
         std::shared_ptr<FrameworkElement> evRep;    // 仅 UI 线程读写的事件回调保活引用（worker 不碰）
         winrt::event_token layoutUpdatedToken{};    // LayoutUpdated 订阅句柄（UI 线程注册/注销）
         std::shared_ptr<Controls::Primitives::Popup> nativeTipPopup; // 仅 UI 线程读写：explorer 原生 XAML 浮动弹窗（AcrylicBrush + ThemeShadow）
@@ -1247,12 +1361,222 @@ namespace {
 
     static void EnsureLayoutEventHook(const std::shared_ptr<BarState>& bar, const FrameworkElement& rep);
 
-    // 静态 Margin 全铺满模型（方案 A）：
-    //   - mode == 1（左停靠，贴边 / 靠近图标均通用）：静态 Margin.Left 避让 TM 右缘 8 DIP，
-    //     Margin.Right = -(nativePadDip - 8 DIP)（主屏 -49.5 / 副屏 -53.5）抵消原生右侧多余留白；
-    //     全程零属性切换、零抽动，满溢时两侧精准 8 DIP（200% = 16px）。
-    //   - mode == 0（右停靠，主/副屏通用）：Margin.Left = 0，Margin.Right 避让 TM 左缘 8 DIP（且不越过托盘左缘 - 8 DIP）。
-    //   - !isTmBar（非 TM 屏）：ClearValue Margin，保持纯原生。
+    // ---------------- IXamlMetadataProvider 辅助与运行时自校准（仅 UI 线程调用） ----------------
+    static Markup::IXamlType GetXamlTypeForObj(const Markup::IXamlMetadataProvider& provider,
+        const winrt::Windows::Foundation::IInspectable& obj, const wchar_t* fallbackName) {
+        if (!provider) return nullptr;
+        try {
+            if (obj) {
+                auto cn = winrt::get_class_name(obj);
+                if (!cn.empty()) {
+                    if (auto xt = provider.GetXamlType(cn)) return xt;
+                }
+            }
+        } catch (...) {}
+        if (fallbackName && fallbackName[0] != L'\0') {
+            try { return provider.GetXamlType(winrt::hstring(fallbackName)); } catch (...) {}
+        }
+        return nullptr;
+    }
+
+    static winrt::Windows::Foundation::IInspectable TryGetRepLayout(const FrameworkElement& rep) {
+        if (!rep) return nullptr;
+        try {
+            auto provider = Application::Current().try_as<Markup::IXamlMetadataProvider>();
+            if (!provider) return nullptr;
+            auto xt = GetXamlTypeForObj(provider, rep, L"Microsoft.UI.Xaml.Controls.ItemsRepeater");
+            if (!xt) return nullptr;
+            auto member = xt.GetMember(L"Layout");
+            if (!member) return nullptr;
+            return member.GetValue(rep);
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    static bool TryGetDoubleProp(const winrt::Windows::Foundation::IInspectable& obj,
+        const wchar_t* fallbackType, const wchar_t* propName, double& outVal) {
+        if (!obj || !propName) return false;
+        try {
+            auto provider = Application::Current().try_as<Markup::IXamlMetadataProvider>();
+            if (!provider) return false;
+            auto xt = GetXamlTypeForObj(provider, obj, fallbackType);
+            if (!xt) return false;
+            auto member = xt.GetMember(winrt::hstring(propName));
+            if (!member) return false;
+            auto boxed = member.GetValue(obj);
+            if (!boxed) return false;
+            outVal = winrt::unbox_value<double>(boxed);
+            return std::isfinite(outVal);
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static bool TrySetDoubleProp(const winrt::Windows::Foundation::IInspectable& obj,
+        const wchar_t* fallbackType, const wchar_t* propName, double val) {
+        if (!obj || !propName || !std::isfinite(val)) return false;
+        try {
+            auto provider = Application::Current().try_as<Markup::IXamlMetadataProvider>();
+            if (!provider) return false;
+            auto xt = GetXamlTypeForObj(provider, obj, fallbackType);
+            if (!xt) return false;
+            auto member = xt.GetMember(winrt::hstring(propName));
+            if (!member) return false;
+            member.SetValue(obj, winrt::box_value(val));
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static void NudgeLayoutRemeasure(const FrameworkElement& rep) {
+        if (!rep) return;
+        try {
+            if (auto layout = TryGetRepLayout(rep)) {
+                double cur = 0.0;
+                if (TryGetDoubleProp(layout, L"Taskbar.TaskbarCollapsibleLayout", L"SystemTrayExtent", cur)) {
+                    (void)TrySetDoubleProp(layout, L"Taskbar.TaskbarCollapsibleLayout", L"SystemTrayExtent", cur + 0.0625);
+                    (void)TrySetDoubleProp(layout, L"Taskbar.TaskbarCollapsibleLayout", L"SystemTrayExtent", cur);
+                }
+            }
+        } catch (...) {}
+        try { rep.InvalidateMeasure(); } catch (...) {}
+        try { rep.InvalidateArrange(); } catch (...) {}
+    }
+
+    static void ReleaseBarLayoutHookOnUiThread(const std::shared_ptr<BarState>& bar) {
+        if (!bar) return;
+        if (bar->hookSlotIdx >= 0 && bar->hookSlotIdx < kMaxOverrideSlots) {
+            auto& slot = g_overrideSlots[bar->hookSlotIdx];
+            slot.active.store(false, std::memory_order_release);
+            slot.extentPtr.store(nullptr, std::memory_order_release);
+            slot.ovSelf.store(nullptr, std::memory_order_release);
+        }
+        bar->hookSlotIdx = -1;
+        bar->hookOvSelf = nullptr;
+        bar->hookExtentPtr = nullptr;
+        bar->lastHookActive = false;
+        bar->lastHookMode = -1;
+        bar->lastHookParamDip = -99999.0;
+        bar->hasCalibratedPad = false;
+        bar->calibratedPadDip = 0.0;
+    }
+
+    static bool EnsureBarLayoutHookOnUiThread(const std::shared_ptr<BarState>& bar, const FrameworkElement& rep) {
+        if (!bar || !rep) return false;
+        auto layout = TryGetRepLayout(rep);
+        if (!layout) return false;
+
+        ::IUnknown* rawUnk = reinterpret_cast<::IUnknown*>(winrt::get_abi(layout));
+        void* ovSelf = nullptr;
+        if (!rawUnk || FAILED(rawUnk->QueryInterface(kIidVirtualizingLayoutOverrides, &ovSelf)) || !ovSelf) {
+            return false;
+        }
+        struct ComReleaseGuard {
+            void* p;
+            ~ComReleaseGuard() {
+                if (p) reinterpret_cast<::IUnknown*>(p)->Release();
+            }
+        } relGuard{ovSelf};
+
+        if (bar->hookSlotIdx >= 0 && bar->hookOvSelf != nullptr) {
+            if (bar->hookOvSelf == ovSelf) {
+                return true;
+            }
+            ReleaseBarLayoutHookOnUiThread(bar);
+        }
+
+        double origVal = 0.0;
+        if (!TryGetDoubleProp(layout, L"Taskbar.TaskbarCollapsibleLayout", L"SystemTrayExtent", origVal)) {
+            return false;
+        }
+
+        ptrdiff_t off = g_calibratedExtentOffset.load(std::memory_order_acquire);
+        if (off < 0) {
+            std::vector<ptrdiff_t> cands;
+            for (ptrdiff_t candOff = 0x08; candOff <= 0x180; candOff += 8) {
+                double v = 0.0;
+                if (SafeReadDouble(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ovSelf) + candOff), v) &&
+                    std::isfinite(v) && std::abs(v - origVal) < 1e-4) {
+                    cands.push_back(candOff);
+                }
+            }
+            if (!cands.empty()) {
+                double probeVal = origVal + 0.375;
+                if (TrySetDoubleProp(layout, L"Taskbar.TaskbarCollapsibleLayout", L"SystemTrayExtent", probeVal)) {
+                    int matchCount = 0;
+                    ptrdiff_t matchedOff = -1;
+                    for (ptrdiff_t candOff : cands) {
+                        double v = 0.0;
+                        if (SafeReadDouble(reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(ovSelf) + candOff), v) &&
+                            std::isfinite(v) && std::abs(v - probeVal) < 1e-4) {
+                            matchedOff = candOff;
+                            ++matchCount;
+                        }
+                    }
+                    (void)TrySetDoubleProp(layout, L"Taskbar.TaskbarCollapsibleLayout", L"SystemTrayExtent", origVal);
+                    if (matchCount == 1 && matchedOff >= 0) {
+                        off = matchedOff;
+                        g_calibratedExtentOffset.store(off, std::memory_order_release);
+                    }
+                }
+            }
+        }
+        if (off < 0) return false;
+
+        double* extPtr = reinterpret_cast<double*>(reinterpret_cast<uintptr_t>(ovSelf) + off);
+        double checkVal = 0.0;
+        if (!SafeReadDouble(extPtr, checkVal) || !std::isfinite(checkVal) || std::abs(checkVal - origVal) > 0.5) {
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lk(g_vtableHookMtx);
+        void** vtbl = *reinterpret_cast<void***>(ovSelf);
+        if (!vtbl || !vtbl[8] || !vtbl[9]) return false;
+
+        if (!g_vtableHookInstalled.load(std::memory_order_acquire)) {
+            g_origMeasureOverride = reinterpret_cast<LayoutOverrideFn>(vtbl[8]);
+            g_origArrangeOverride = reinterpret_cast<LayoutOverrideFn>(vtbl[9]);
+            DWORD oldProt = 0;
+            if (!VirtualProtect(&vtbl[8], sizeof(void*) * 2, PAGE_READWRITE, &oldProt)) {
+                g_origMeasureOverride = nullptr;
+                g_origArrangeOverride = nullptr;
+                return false;
+            }
+            vtbl[8] = reinterpret_cast<void*>(&HookedMeasureOverride);
+            vtbl[9] = reinterpret_cast<void*>(&HookedArrangeOverride);
+            DWORD dummy = 0;
+            VirtualProtect(&vtbl[8], sizeof(void*) * 2, oldProt, &dummy);
+            g_vtableHookInstalled.store(true, std::memory_order_release);
+        }
+
+        int allocIdx = -1;
+        for (int i = 0; i < kMaxOverrideSlots; ++i) {
+            void* cur = g_overrideSlots[i].ovSelf.load(std::memory_order_acquire);
+            if (cur == ovSelf) { allocIdx = i; break; }
+            if (cur == nullptr && allocIdx < 0) allocIdx = i;
+        }
+        if (allocIdx < 0) return false;
+
+        auto& slot = g_overrideSlots[allocIdx];
+        slot.active.store(false, std::memory_order_release);
+        slot.reentrantDepth = 0;
+        slot.extentPtr.store(extPtr, std::memory_order_release);
+        slot.ovSelf.store(ovSelf, std::memory_order_release);
+
+        bar->hookSlotIdx = allocIdx;
+        bar->hookOvSelf = ovSelf;
+        bar->hookExtentPtr = extPtr;
+        return true;
+    }
+
+    // 静态对称 Margin + 自校准 IVirtualizingLayoutOverrides 作用域守卫（失败时自动回退方案 A）：
+    //   - mode == 1（左停靠，贴边 / 靠近图标均通用）：静态对称 Margin(mDip, 0, mDip, 0) 确保严格屏幕正中，
+    //     守卫临时收窄 m_systemTrayExtent 使满溢右缘精准贴齐托盘左侧 8 DIP（16px）；
+    //   - mode == 0（右停靠，主/副屏通用）：Margin ClearValue 确保严格屏幕正中与左侧 0px 浪费，
+    //     守卫临时调整 m_systemTrayExtent 使满溢右缘精准贴齐 TM 左侧 8 DIP（16px）；
+    //   - !isTmBar（非 TM 屏）：停用守卫并 ClearValue Margin，保持纯原生。
     static void ApplyFixedLayoutCore(const std::shared_ptr<BarState>& bar, const FrameworkElement& frame, const FrameworkElement& rep,
         double targetBoundaryPx, double sysLeftPx, double scale, int mode, bool isTmBar) {
         if (!bar || !rep) return;
@@ -1281,6 +1605,11 @@ namespace {
             bar->hasAppliedMargin = false;
             bar->lastAppliedMarginLeftDip = 0.0;
             bar->lastAppliedMarginRightDip = 0.0;
+            bar->lastHookActive = false;
+            bar->lastHookMode = -1;
+            bar->lastHookParamDip = -99999.0;
+            bar->hasCalibratedPad = false;
+            bar->calibratedPadDip = 0.0;
             bar->lastAppliedMode = -1;
             bar->cleanedNativeOnce.store(true);
             EnsureLayoutEventHook(bar, rep);
@@ -1297,54 +1626,129 @@ namespace {
             }
         } catch (...) {}
 
-        //   2. 非 TM 屏：无条件还原原生 Margin
+        //   2. 非 TM 屏：停用守卫并还原原生 Margin
         if (!isTmBar) {
+            bool needNudge = bar->lastHookActive;
+            if (bar->hookSlotIdx >= 0 && bar->hookSlotIdx < kMaxOverrideSlots) {
+                g_overrideSlots[bar->hookSlotIdx].active.store(false, std::memory_order_release);
+            }
+            bar->lastHookActive = false;
+            bar->lastHookMode = -1;
+            bar->lastHookParamDip = -99999.0;
             if (bar->hasAppliedMargin) {
                 try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
                 bar->hasAppliedMargin = false;
                 bar->lastAppliedMarginLeftDip = 0.0;
                 bar->lastAppliedMarginRightDip = 0.0;
+            }
+            if (needNudge) {
+                NudgeLayoutRemeasure(rep);
             }
             bar->lastAppliedMode = -1;
             bar->applied.store(true);
             return;
         }
 
-        double nativePadDip = isPrimaryTray ? kSysExtraPrimaryDip : kSysExtraSecondaryDip;
-        double R_native_px = sysLeftEff - nativePadDip * scale;
+        bool hookOk = EnsureBarLayoutHookOnUiThread(bar, rep);
+        if (hookOk && bar->hookExtentPtr && sysLeftPx > trayLeftPx + 50.0) {
+            double rawTrayDip = DMax(0.0, (trayRightPx - sysLeftPx) / scale);
+            double curNativeDip = 0.0;
+            if (SafeReadDouble(bar->hookExtentPtr, curNativeDip) && std::isfinite(curNativeDip)) {
+                double candPad = curNativeDip - rawTrayDip;
+                if (std::isfinite(candPad) && candPad >= 0.0 && candPad <= 120.0) {
+                    bar->calibratedPadDip = candPad;
+                    bar->hasCalibratedPad = true;
+                }
+            }
+        }
+        double nativePadDip = bar->hasCalibratedPad
+            ? bar->calibratedPadDip
+            : (isPrimaryTray ? kSysExtraPrimaryDip : kSysExtraSecondaryDip);
+
         double mLeftDip = 0.0;
         double mRightDip = 0.0;
 
-        if (mode == 1) {
-            // 左停靠（贴边 / 靠近图标）：静态避让 TM 右缘，负 Right 抵消原生右侧多余留白
-            mLeftDip = DMax(0.0, (targetBoundaryPx - trayLeftPx) / scale);
-            double targetRightPx = sysLeftEff - kRightTrayGapDip * scale;
-            mRightDip = DMax(-nativePadDip, (R_native_px - targetRightPx) / scale);
-        } else {
-            // 右停靠（主/副屏通用）：左侧贴 0，右侧避让 TM 左缘 8 DIP（且不超过托盘左缘 - 8 DIP）
-            mLeftDip = 0.0;
-            double maxAllowedRightPx = sysLeftEff - kRightTrayGapDip * scale;
-            double targetRightPx = DMin(targetBoundaryPx, maxAllowedRightPx);
-            mRightDip = DMax(-nativePadDip, (R_native_px - targetRightPx) / scale);
-        }
-
-        if (std::abs(mLeftDip) <= 0.25 && std::abs(mRightDip) <= 0.25) {
-            if (bar->hasAppliedMargin) {
-                try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
-                bar->hasAppliedMargin = false;
-                bar->lastAppliedMarginLeftDip = 0.0;
-                bar->lastAppliedMarginRightDip = 0.0;
+        if (hookOk) {
+            auto& slot = g_overrideSlots[bar->hookSlotIdx];
+            double hookParam = 0.0;
+            if (mode == 1) {
+                double mDip = DMax(0.0, (targetBoundaryPx - trayLeftPx) / scale);
+                mLeftDip = mDip;
+                mRightDip = mDip;
+                double reduceDip = mDip + (nativePadDip - kRightTrayGapDip);
+                slot.mode.store(1, std::memory_order_relaxed);
+                slot.leftModeReduceDip.store(reduceDip, std::memory_order_relaxed);
+                hookParam = reduceDip;
+            } else {
+                mLeftDip = 0.0;
+                mRightDip = 0.0;
+                double maxAllowedRightPx = sysLeftEff - kRightTrayGapDip * scale;
+                double targetRightPx = DMin(targetBoundaryPx, maxAllowedRightPx);
+                double targetExtentDip = DMax(0.0, (trayRightPx - targetRightPx) / scale);
+                slot.mode.store(0, std::memory_order_relaxed);
+                slot.rightModeTargetDip.store(targetExtentDip, std::memory_order_relaxed);
+                slot.rightModeMinFloorOffsetDip.store(nativePadDip - kRightTrayGapDip, std::memory_order_relaxed);
+                hookParam = targetExtentDip;
             }
-        } else if (!bar->hasAppliedMargin ||
-                   std::abs(bar->lastAppliedMarginLeftDip - mLeftDip) > 0.25 ||
-                   std::abs(bar->lastAppliedMarginRightDip - mRightDip) > 0.25) {
-            try {
-                rep.Margin(Thickness(bar->origMargin.Left + mLeftDip, bar->origMargin.Top,
-                                     bar->origMargin.Right + mRightDip, bar->origMargin.Bottom));
-                bar->hasAppliedMargin = true;
-                bar->lastAppliedMarginLeftDip = mLeftDip;
-                bar->lastAppliedMarginRightDip = mRightDip;
-            } catch (...) {}
+            slot.active.store(true, std::memory_order_release);
+
+            if (std::abs(mLeftDip) <= 0.25 && std::abs(mRightDip) <= 0.25) {
+                if (bar->hasAppliedMargin) {
+                    try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
+                    bar->hasAppliedMargin = false;
+                    bar->lastAppliedMarginLeftDip = 0.0;
+                    bar->lastAppliedMarginRightDip = 0.0;
+                }
+            } else if (!bar->hasAppliedMargin ||
+                       std::abs(bar->lastAppliedMarginLeftDip - mLeftDip) > 0.25 ||
+                       std::abs(bar->lastAppliedMarginRightDip - mRightDip) > 0.25) {
+                try {
+                    rep.Margin(Thickness(bar->origMargin.Left + mLeftDip, bar->origMargin.Top,
+                                         bar->origMargin.Right + mRightDip, bar->origMargin.Bottom));
+                    bar->hasAppliedMargin = true;
+                    bar->lastAppliedMarginLeftDip = mLeftDip;
+                    bar->lastAppliedMarginRightDip = mRightDip;
+                } catch (...) {}
+            }
+
+            if (!bar->lastHookActive || bar->lastHookMode != mode || std::abs(bar->lastHookParamDip - hookParam) > 0.25) {
+                bar->lastHookActive = true;
+                bar->lastHookMode = mode;
+                bar->lastHookParamDip = hookParam;
+                NudgeLayoutRemeasure(rep);
+            }
+        } else {
+            // 自动回退安全路径（方案 A 静态 Margin）
+            double R_native_px = sysLeftEff - nativePadDip * scale;
+            if (mode == 1) {
+                mLeftDip = DMax(0.0, (targetBoundaryPx - trayLeftPx) / scale);
+                double targetRightPx = sysLeftEff - kRightTrayGapDip * scale;
+                mRightDip = DMax(-nativePadDip, (R_native_px - targetRightPx) / scale);
+            } else {
+                mLeftDip = 0.0;
+                double maxAllowedRightPx = sysLeftEff - kRightTrayGapDip * scale;
+                double targetRightPx = DMin(targetBoundaryPx, maxAllowedRightPx);
+                mRightDip = DMax(-nativePadDip, (R_native_px - targetRightPx) / scale);
+            }
+
+            if (std::abs(mLeftDip) <= 0.25 && std::abs(mRightDip) <= 0.25) {
+                if (bar->hasAppliedMargin) {
+                    try { rep.ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
+                    bar->hasAppliedMargin = false;
+                    bar->lastAppliedMarginLeftDip = 0.0;
+                    bar->lastAppliedMarginRightDip = 0.0;
+                }
+            } else if (!bar->hasAppliedMargin ||
+                       std::abs(bar->lastAppliedMarginLeftDip - mLeftDip) > 0.25 ||
+                       std::abs(bar->lastAppliedMarginRightDip - mRightDip) > 0.25) {
+                try {
+                    rep.Margin(Thickness(bar->origMargin.Left + mLeftDip, bar->origMargin.Top,
+                                         bar->origMargin.Right + mRightDip, bar->origMargin.Bottom));
+                    bar->hasAppliedMargin = true;
+                    bar->lastAppliedMarginLeftDip = mLeftDip;
+                    bar->lastAppliedMarginRightDip = mRightDip;
+                } catch (...) {}
+            }
         }
 
         bar->lastAppliedMode = mode;
@@ -2103,6 +2507,7 @@ namespace {
     // 仅在 UI 线程调用：注销当前 LayoutUpdated 订阅并清空事件保活与双态缓存（不依赖外部传入的 rep 是否非空）
     static void UnhookEventOnUiThread(const std::shared_ptr<BarState>& bar) {
         if (!bar) return;
+        ReleaseBarLayoutHookOnUiThread(bar);
         CloseNativeToolTipOnUiThread(bar);
         std::shared_ptr<FrameworkElement> localEvRep = bar->evRep; // 先抓住强引用保活，确保注销时对象未析构
         if (bar->eventHookActive.exchange(false)) {
@@ -2192,6 +2597,7 @@ namespace {
                     try { (*rep).ClearValue(FrameworkElement::MaxWidthProperty()); } catch (...) {}
                     try { (*rep).ClearValue(FrameworkElement::MarginProperty()); } catch (...) {}
                     try { (*rep).ClearValue(FrameworkElement::HorizontalAlignmentProperty()); } catch (...) {}
+                    NudgeLayoutRemeasure(*rep);
                 }
                 std::vector<FrameworkElement> allBtns;
                 if (frame && *frame) {
